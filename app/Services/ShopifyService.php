@@ -92,18 +92,29 @@ class ShopifyService
                 ->asJson()
                 ->withoutVerifying()
                 ->timeout(20)
-                ->retry(2, 250);
+                ->retry(2, 250, null, false);
 
-            $response = $client->send(strtoupper($method), $url, [
-                'query' => $query,
-                'json' => $payload,
-            ]);
+            $options = ['query' => $query];
+            if (strtoupper($method) !== 'GET' && $payload !== []) {
+                $options['json'] = $payload;
+            }
+
+            $response = $client->send(strtoupper($method), $url, $options);
+
+            $message = 'ok';
+            if (!$response->successful()) {
+                $message = 'Shopify API request failed with HTTP ' . $response->status();
+                $responseBody = trim($response->body());
+                if ($responseBody !== '') {
+                    $message .= ': ' . substr($responseBody, 0, 1000);
+                }
+            }
 
             return [
                 'success' => $response->successful(),
                 'status' => $response->status(),
                 'data' => $response->json(),
-                'message' => $response->successful() ? 'ok' : 'Shopify API request failed',
+                'message' => $message,
             ];
         } catch (\Throwable $e) {
 
@@ -147,7 +158,7 @@ class ShopifyService
                 ->withoutVerifying()
                 ->asJson()
                 ->timeout(20)
-                ->retry(2, 250)
+                ->retry(2, 250, null, false)
                 ->post($url, $payload);
 
             $data = $response->json() ?? [];
@@ -2400,6 +2411,175 @@ class ShopifyService
     }   
 
     /**
+     * Resolve the location Shopify associates with this shop's fulfillment service.
+     */
+    public function getFulfillmentServiceLocationId(int $shopId): array
+    {
+        $shop = Shop::find($shopId);
+        if (!$shop) {
+            return ['success' => false, 'status' => 404, 'message' => 'Shop not found'];
+        }
+
+        $servicePrefix = 'gid://shopify/FulfillmentService/';
+        $locationPrefix = 'gid://shopify/Location/';
+        $servicesResult = $this->request(
+            $shopId,
+            'GET',
+            'fulfillment_services',
+            [],
+            ['scope' => 'all']
+        );
+        if (!($servicesResult['success'] ?? false)) {
+            return [
+                'success' => false,
+                'status' => $servicesResult['status'] ?? 500,
+                'message' => $servicesResult['message']
+                    ?? 'Failed to find the DTFTA Fulfillment Service for this shop.',
+            ];
+        }
+
+        $dtftaServiceNames = ['dtfta', 'dtfta fulfillment service'];
+        $dtftaServices = collect(data_get($servicesResult, 'data.fulfillment_services', []))
+            ->filter(fn ($item) => in_array(
+                strtolower(trim((string) data_get($item, 'name', ''))),
+                $dtftaServiceNames,
+                true
+            ))
+            ->values();
+
+        $savedServiceId = trim((string) $shop->fulfillment_service_id);
+        $savedLegacyId = str_starts_with($savedServiceId, $servicePrefix)
+            ? substr($savedServiceId, strlen($servicePrefix))
+            : $savedServiceId;
+        $service = $savedLegacyId !== ''
+            ? $dtftaServices->first(fn ($item) =>
+                (string) data_get($item, 'id', '') === $savedLegacyId
+            )
+            : null;
+
+        if (!$service && $dtftaServices->count() === 1) {
+            $service = $dtftaServices->first();
+        }
+
+        if (!$service) {
+            return [
+                'success' => false,
+                'status' => 422,
+                'message' => $dtftaServices->isEmpty()
+                    ? 'Could not find the existing DTFTA Fulfillment Service in Shopify.'
+                    : 'Multiple DTFTA Fulfillment Services were found; the correct service is ambiguous.',
+            ];
+        }
+
+        $serviceLegacyId = trim((string) data_get($service, 'id', ''));
+        $locationId = trim((string) data_get($service, 'location_id', ''));
+        if ($serviceLegacyId === '' || !ctype_digit($serviceLegacyId) || $locationId === '') {
+            return [
+                'success' => false,
+                'status' => 422,
+                'message' => 'Shopify did not return the ID and location for the DTFTA Fulfillment Service.',
+            ];
+        }
+
+        $serviceId = $servicePrefix . $serviceLegacyId;
+        if (filter_var(data_get($service, 'inventory_management'), FILTER_VALIDATE_BOOLEAN)) {
+            $inventoryManagementResult = $this->disableFulfillmentServiceInventoryManagement(
+                $shopId,
+                $serviceId
+            );
+            if (!($inventoryManagementResult['success'] ?? false)) {
+                return $inventoryManagementResult;
+            }
+        }
+
+        if ($shop->fulfillment_service_id !== $serviceId) {
+            $shop->fulfillment_service_id = $serviceId;
+            $shop->save();
+        }
+
+        if (ctype_digit($locationId)) {
+            $locationId = $locationPrefix . $locationId;
+        } elseif (!str_starts_with($locationId, $locationPrefix)) {
+            return [
+                'success' => false,
+                'status' => 422,
+                'message' => 'Shopify returned an invalid DTFTA Fulfillment Service location ID.',
+            ];
+        }
+
+        return [
+            'success' => true,
+            'status' => 200,
+            'data' => ['location_id' => $locationId],
+        ];
+    }
+
+    private function disableFulfillmentServiceInventoryManagement(int $shopId, string $serviceId): array
+    {
+        $mutation = <<<'GQL'
+        mutation DisableFulfillmentServiceInventoryManagement($id: ID!, $inventoryManagement: Boolean!) {
+          fulfillmentServiceUpdate(id: $id, inventoryManagement: $inventoryManagement) {
+            fulfillmentService {
+              id
+              inventoryManagement
+            }
+            userErrors {
+              field
+              message
+            }
+          }
+        }
+        GQL;
+
+        $result = $this->graphqlRequest($shopId, $mutation, [
+            'id' => $serviceId,
+            'inventoryManagement' => false,
+        ]);
+        if (!($result['success'] ?? false)) {
+            return [
+                'success' => false,
+                'status' => $result['status'] ?? 500,
+                'message' => $result['message']
+                    ?? 'Failed to disable Shopify inventory management for the DTFTA Fulfillment Service.',
+                'data' => $result['data'] ?? null,
+                'errors' => $result['errors'] ?? [],
+            ];
+        }
+
+        $payload = data_get($result, 'data.fulfillmentServiceUpdate');
+        $userErrors = data_get($payload, 'userErrors', []);
+        if (!empty($userErrors)) {
+            $errorDetails = collect($userErrors)
+                ->map(fn ($error) => $error['message'] ?? 'Unknown Shopify error')
+                ->implode('; ');
+
+            return [
+                'success' => false,
+                'status' => 422,
+                'message' => 'Could not disable fulfillment-service inventory management: ' . $errorDetails,
+                'data' => $payload,
+                'errors' => $userErrors,
+            ];
+        }
+
+        if (data_get($payload, 'fulfillmentService.inventoryManagement') !== false) {
+            return [
+                'success' => false,
+                'status' => 502,
+                'message' => 'Shopify did not confirm that DTFTA Fulfillment Service inventory management was disabled.',
+                'data' => $payload,
+                'errors' => [],
+            ];
+        }
+
+        return [
+            'success' => true,
+            'status' => 200,
+            'data' => data_get($payload, 'fulfillmentService'),
+        ];
+    }
+
+    /**
      * Ensure the shop has a fulfillment service and a US-configured location.
      * Uses Shopify GraphQL as requested by frontend integration.
      */
@@ -2454,7 +2634,7 @@ class ShopifyService
         $createResult = $this->graphqlRequest($shopId, $createMutation, [
             'name' => 'DTFTA',
             'callbackUrl' => $callbackUrl,
-            'inventoryManagement' => true,
+            'inventoryManagement' => false,
             'trackingSupport' => true,
         ]);
 
@@ -4306,12 +4486,81 @@ class ShopifyService
      * - ["gid://shopify/ProductVariant/111", "gid://shopify/ProductVariant/222"]
      * - [111, 222]
      */
+    private function findDeliveryProfileByName(int $shopId, string $profileName): array
+    {
+        $query = <<<'GRAPHQL'
+        query FindDeliveryProfileByName {
+          deliveryProfiles(first: 50) {
+            edges {
+              node {
+                id
+                name
+              }
+            }
+          }
+        }
+        GRAPHQL;
+
+        $result = $this->graphqlRequest($shopId, $query);
+        if (! ($result['success'] ?? false)) {
+            return [
+                'success' => false,
+                'status' => $result['status'] ?? 500,
+                'message' => $result['message'] ?? 'Failed to retrieve Shopify delivery profiles.',
+                'errors' => $result['errors'] ?? [],
+            ];
+        }
+
+        $matches = array_values(array_filter(
+            data_get($result, 'data.deliveryProfiles.edges', []),
+            fn ($edge) => data_get($edge, 'node.name') === $profileName
+        ));
+
+        if (count($matches) !== 1) {
+            return [
+                'success' => false,
+                'status' => count($matches) > 1 ? 409 : 404,
+                'message' => count($matches) > 1
+                    ? "Multiple Shopify delivery profiles are named {$profileName}."
+                    : "Shopify delivery profile {$profileName} was not found.",
+                'errors' => [],
+            ];
+        }
+
+        return [
+            'success' => true,
+            'status' => 200,
+            'delivery_profile_id' => data_get($matches[0], 'node.id'),
+        ];
+    }
+
     public function assignVariantsToDeliveryProfile(
         int $shopId,
         string $deliveryProfileId,
         array $variantIds
     ): array {
         try {
+            $deliveryProfileId = trim($deliveryProfileId);
+            if ($deliveryProfileId === '') {
+                $profileResult = $this->findDeliveryProfileByName($shopId, 'DTFTA Shipping');
+                if (! ($profileResult['success'] ?? false)) {
+                    return [
+                        'success' => false,
+                        'status' => $profileResult['status'] ?? 500,
+                        'message' => $profileResult['message'] ?? 'Failed to resolve the DTFTA Shipping profile.',
+                        'data' => null,
+                        'errors' => $profileResult['errors'] ?? [],
+                    ];
+                }
+
+                $deliveryProfileId = (string) $profileResult['delivery_profile_id'];
+                $shop = Shop::find($shopId);
+                if ($shop && empty($shop->shipping_profile_id)) {
+                    $shop->shipping_profile_id = $deliveryProfileId;
+                    $shop->save();
+                }
+            }
+
             $profileGid = str_starts_with($deliveryProfileId, 'gid://')
                 ? $deliveryProfileId
                 : "gid://shopify/DeliveryProfile/{$deliveryProfileId}";

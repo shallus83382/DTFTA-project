@@ -6,6 +6,8 @@ use App\Http\Controllers\Controller;
 use Illuminate\Http\Request;
 use App\Models\Shop;
 use App\Services\ShopifyService;
+use App\Services\AppSignatureVerifier;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Validation\Rule;
 use Illuminate\Support\Facades\Log;
 
@@ -13,6 +15,110 @@ class ShopController extends Controller
 {
     public function __construct(private ShopifyService $shopifyService)
     {
+    }
+
+    public function refreshAccessTokenSigned(Request $request)
+    {
+        $shopDomain = strtolower(trim((string) $request->header('X-Shop', '')));
+        $payloadShopDomain = strtolower(trim((string) $request->input('shop_domain', '')));
+        $timestamp = (string) $request->header('X-App-Timestamp', '');
+        $signature = (string) $request->header('X-App-Signature', '');
+
+        if (
+            $shopDomain === ''
+            || $shopDomain !== $payloadShopDomain
+            || !preg_match('/^[a-z0-9][a-z0-9-]*\.myshopify\.com$/D', $shopDomain)
+        ) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Invalid shop domain.',
+            ], 422);
+        }
+
+        $timestampMilliseconds = ctype_digit($timestamp) ? (int) $timestamp : 0;
+        if (
+            $timestampMilliseconds === 0
+            || abs((int) floor(microtime(true) * 1000) - $timestampMilliseconds) > 300000
+            || !app(AppSignatureVerifier::class)->verify(
+                $request,
+                $timestamp,
+                $signature,
+                AppSignatureVerifier::MODE_TIMESTAMP_PLUS_PAYLOAD_VARIANTS
+            )
+        ) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Invalid or expired request signature.',
+            ], 401);
+        }
+
+        $validated = $request->validate([
+            'shopify_access_token' => ['required', 'string', 'max:2048'],
+        ]);
+
+        $shop = Shop::where('shop_domain', $shopDomain)
+            ->orderByDesc('id')
+            ->first();
+
+        if (!$shop || $shop->status !== 'active') {
+            return response()->json([
+                'success' => false,
+                'message' => 'Active store record not found.',
+            ], 404);
+        }
+
+        try {
+            $version = (string) config('services.shopify.api_version', '2025-10');
+            $shopifyResponse = Http::withHeaders([
+                'X-Shopify-Access-Token' => $validated['shopify_access_token'],
+            ])
+                ->acceptJson()
+                ->timeout(15)
+                ->post("https://{$shopDomain}/admin/api/{$version}/graphql.json", [
+                    'query' => '{ shop { myshopifyDomain } }',
+                ]);
+        } catch (\Throwable $e) {
+            Log::warning('Shopify token refresh validation request failed.', [
+                'shop_id' => $shop->id,
+                'error' => $e->getMessage(),
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Could not validate the current Shopify session.',
+            ], 502);
+        }
+
+        $returnedShop = strtolower((string) data_get(
+            $shopifyResponse->json(),
+            'data.shop.myshopifyDomain',
+            ''
+        ));
+
+        if (
+            !$shopifyResponse->successful()
+            || !empty(data_get($shopifyResponse->json(), 'errors'))
+            || $returnedShop !== $shopDomain
+        ) {
+            Log::warning('Shopify rejected the current app session during token refresh.', [
+                'shop_id' => $shop->id,
+                'shopify_status' => $shopifyResponse->status(),
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'The current Shopify session could not be validated. Reauthorize the app and try again.',
+            ], $shopifyResponse->status() === 401 ? 401 : 422);
+        }
+
+        $shop->forceFill([
+            'shopify_access_token' => encrypt($validated['shopify_access_token']),
+        ])->save();
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Shopify access token refreshed.',
+        ]);
     }
 
     /**

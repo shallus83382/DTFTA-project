@@ -598,64 +598,92 @@ class CreateShopifyCustomProductService
             }
 
             $shopifyProductId = $customProduct->shopify_product_id;
-            $customVariants = $customProduct->variants()->whereNotNull('shopify_variant_id')->get();
-            $shopifyVariantIds = $customVariants->pluck('shopify_variant_id')->all();
+            $shopifyVariantsResult = $this->shopifyService->getProductVariantsByProductId(
+                (int) $shopId,
+                (string) $shopifyProductId
+            );
+            if (! ($shopifyVariantsResult['success'] ?? false)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => $shopifyVariantsResult['message']
+                        ?? 'Failed to retrieve the published Shopify product variants.',
+                ], $shopifyVariantsResult['status'] ?? 422);
+            }
+
+            $shopifyVariants = data_get($shopifyVariantsResult, 'data.variants', []);
+            $shopifyVariantIds = collect($shopifyVariants)
+                ->pluck('id')
+                ->filter()
+                ->unique()
+                ->values()
+                ->all();
+
+            if (empty($shopifyVariantIds)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'No Shopify variants were found for the published product.',
+                ], 422);
+            }
 
             $deliveryProfileResult = null;
-            if (! empty($shop->shipping_profile_id) && ! empty($shopifyVariantIds)) {
-                $deliveryProfileResult = $this->shopifyService->assignVariantsToDeliveryProfile(
-                    (int) $shopId,
-                    (string) $shop->shipping_profile_id,
-                    $shopifyVariantIds
-                );
+            $deliveryProfileResult = $this->shopifyService->assignVariantsToDeliveryProfile(
+                (int) $shopId,
+                (string) ($shop->shipping_profile_id ?? ''),
+                $shopifyVariantIds
+            );
 
-                if (! ($deliveryProfileResult['success'] ?? false)) {
-                    Log::warning('Shopify delivery profile assignment failed for custom product.', [
-                        'shop_id' => $shopId,
-                        'product_id' => $shopifyProductId,
-                        'shipping_profile_id' => $shop->shipping_profile_id,
-                        'variant_ids' => $shopifyVariantIds,
-                        'error' => $deliveryProfileResult['message'] ?? 'Failed to assign variants to delivery profile.',
-                    ]);
-                }
+            if (! ($deliveryProfileResult['success'] ?? false)) {
+                Log::warning('Shopify delivery profile assignment failed for custom product.', [
+                    'shop_id' => $shopId,
+                    'product_id' => $shopifyProductId,
+                    'shipping_profile_id' => $shop->shipping_profile_id,
+                    'variant_ids' => $shopifyVariantIds,
+                    'error' => $deliveryProfileResult['message'] ?? 'Failed to assign variants to delivery profile.',
+                ]);
+
+                return response()->json([
+                    'success' => false,
+                    'message' => $deliveryProfileResult['message']
+                        ?? 'Failed to assign the product to the DTFTA Shipping profile.',
+                    'errors' => $deliveryProfileResult['errors'] ?? [],
+                ], $deliveryProfileResult['status'] ?? 422);
             }
 
             $inventoryAssignmentResults = [];
-            if (! empty($shop->location_id) && ! empty($shopifyVariantIds)) {
-                $fetchedVariants = $this->fetchMergedShopifyVariants(
-                    (int) $shopId,
-                    (string) $shopifyProductId,
-                    [],
-                    $customVariants->count()
-                );
-
-                $mappedVariantIds = array_fill_keys(
-                    array_map('strval', $shopifyVariantIds),
-                    true
-                );
-                $inventoryVariants = array_values(array_filter(
-                    $fetchedVariants,
-                    fn ($variant) => isset($mappedVariantIds[(string) data_get($variant, 'id', '')])
-                ));
-
-                if (!empty($inventoryVariants)) {
-                    $inventoryResult = $this->shopifyService->assignVariantsToInventoryLocation(
-                        (int) $shopId,
-                        $inventoryVariants,
-                        (string) $shop->location_id
-                    );
-
-                    if (! ($inventoryResult['success'] ?? false)) {
-                        Log::warning('Shopify inventory location assignment failed for custom product.', [
-                            'shop_id' => $shopId,
-                            'product_id' => $shopifyProductId,
-                            'location_id' => $shop->location_id,
-                            'error' => $inventoryResult['message'] ?? 'Failed to assign variants to inventory location.',
-                        ]);
-                    } else {
-                        $inventoryAssignmentResults = data_get($inventoryResult, 'data.assignments', []);
-                    }
+            if (!empty($shopifyVariantIds)) {
+                $serviceLocationResult = $this->shopifyService->getFulfillmentServiceLocationId((int) $shopId);
+                if (!($serviceLocationResult['success'] ?? false)) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => $serviceLocationResult['message']
+                            ?? 'Failed to resolve the DTFTA Fulfillment Service inventory location.',
+                    ], $serviceLocationResult['status'] ?? 422);
                 }
+
+                $serviceLocationId = (string) data_get($serviceLocationResult, 'data.location_id', '');
+                $inventoryResult = $this->shopifyService->assignVariantsToInventoryLocation(
+                    (int) $shopId,
+                    $shopifyVariants,
+                    $serviceLocationId
+                );
+
+                if (!($inventoryResult['success'] ?? false)) {
+                    Log::warning('Shopify DTFTA inventory location assignment failed for custom product.', [
+                        'shop_id' => $shopId,
+                        'product_id' => $shopifyProductId,
+                        'location_id' => $serviceLocationId,
+                        'error' => $inventoryResult['message'] ?? 'Failed to assign variants to DTFTA inventory location.',
+                    ]);
+
+                    return response()->json([
+                        'success' => false,
+                        'message' => $inventoryResult['message']
+                            ?? 'Failed to assign variants to the DTFTA Fulfillment Service location.',
+                        'errors' => $inventoryResult['errors'] ?? [],
+                    ], $inventoryResult['status'] ?? 422);
+                }
+
+                $inventoryAssignmentResults = data_get($inventoryResult, 'data.assignments', []);
             }
 
             // Cleanup media cache
@@ -1441,10 +1469,10 @@ class CreateShopifyCustomProductService
         );
 
         $deliveryProfileResult = null;
-        if (! empty($shop->shipping_profile_id) && ! empty($shopifyVariantIds)) {
+        if (! empty($shopifyVariantIds)) {
             $deliveryProfileResult = $this->shopifyService->assignVariantsToDeliveryProfile(
                 (int) $shopId,
-                (string) $shop->shipping_profile_id,
+                (string) ($shop->shipping_profile_id ?? ''),
                 $shopifyVariantIds
             );
 
@@ -1460,7 +1488,9 @@ class CreateShopifyCustomProductService
         }
 
         $inventoryAssignmentResults = [];
-        if (! empty($shop->location_id) && ! empty($shopifyVariantIds)) {
+        if (!empty($shopifyVariantIds)) {
+            $serviceLocationResult = $this->shopifyService->getFulfillmentServiceLocationId((int) $shopId);
+            $serviceLocationId = (string) data_get($serviceLocationResult, 'data.location_id', '');
             $mappedVariantIds = array_fill_keys(
                 array_map('strval', $shopifyVariantIds),
                 true
@@ -1470,7 +1500,14 @@ class CreateShopifyCustomProductService
                 fn ($variant) => isset($mappedVariantIds[(string) data_get($variant, 'id', '')])
             ));
 
-            if (count($inventoryVariants) !== count($shopifyVariantIds)) {
+            if (!($serviceLocationResult['success'] ?? false)) {
+                Log::warning('Could not resolve DTFTA Fulfillment Service location for custom product inventory assignment.', [
+                    'shop_id' => $shopId,
+                    'product_id' => $shopifyProductId,
+                    'fulfillment_service_id' => $shop->fulfillment_service_id,
+                    'error' => $serviceLocationResult['message'] ?? 'Unknown error',
+                ]);
+            } elseif (count($inventoryVariants) !== count($shopifyVariantIds)) {
                 Log::warning('Could not resolve every Shopify inventory item for the created variants.', [
                     'shop_id' => $shopId,
                     'product_id' => $shopifyProductId,
@@ -1481,15 +1518,15 @@ class CreateShopifyCustomProductService
                 $inventoryResult = $this->shopifyService->assignVariantsToInventoryLocation(
                     (int) $shopId,
                     $inventoryVariants,
-                    (string) $shop->location_id
+                    $serviceLocationId
                 );
 
                 if (! ($inventoryResult['success'] ?? false)) {
-                    Log::warning('Shopify inventory location assignment failed for custom product.', [
+                    Log::warning('Shopify DTFTA inventory location assignment failed for custom product.', [
                         'shop_id' => $shopId,
                         'product_id' => $shopifyProductId,
-                        'location_id' => $shop->location_id,
-                        'error' => $inventoryResult['message'] ?? 'Failed to assign variants to inventory location.',
+                        'location_id' => $serviceLocationId,
+                        'error' => $inventoryResult['message'] ?? 'Failed to assign variants to DTFTA inventory location.',
                     ]);
                 } else {
                     $inventoryAssignmentResults = data_get($inventoryResult, 'data.assignments', []);

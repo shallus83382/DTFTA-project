@@ -29,6 +29,7 @@ Route::prefix('v1')->group(function () {
     Route::get('/webhooks/status', [WebhookController::class, 'status']);
     Route::post('/fulfillment_order_notification', [WebhookController::class, 'fulfillmentOrderNotification'])
         ->middleware('throttle:120,1');
+    Route::post('/shops/token-refresh', [ShopController::class, 'refreshAccessTokenSigned']);
 
     // CRM utility endpoints for frontend/Postman without CSRF
     Route::post('/update-status', [CrmController::class, 'updateStatus']);
