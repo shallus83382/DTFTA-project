@@ -1171,6 +1171,12 @@ select option:disabled {
     letter-spacing: 0.5px;
 }
 
+.status-badge.status-billing-pending {
+    background: linear-gradient(135deg, #facc15, #eab308);
+    color: #422006;
+    border: 1px solid #fef08a;
+}
+
 .status-badge.status-new {
     background-color: rgba(59, 130, 246, 0.2);
     color: #60a5fa;

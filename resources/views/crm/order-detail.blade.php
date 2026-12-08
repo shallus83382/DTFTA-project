@@ -58,10 +58,15 @@
                                 {{ !empty($addressParts) ? implode(', ', $addressParts) : 'N/A' }}
                             </b>
                         </div>
+                        @php
+                            $currentStatusValue = strtolower((string) ($order->fulfillment_status ?? ''));
+                            $currentStatusIsBillingPending = str_contains($currentStatusValue, 'billing')
+                                || in_array($currentStatusValue, ['payment_pending', 'payment_required'], true);
+                        @endphp
                         <div class="job-info-row status-row">
                             <span>Current Status</span>
                             <span id="statusBadge"
-                                class="status-badge">{{ strtoupper(str_replace('_', ' ', $order->fulfillment_status)) }}</span>
+                                class="status-badge {{ $currentStatusIsBillingPending ? 'status-billing-pending' : '' }}">{{ strtoupper(str_replace('_', ' ', $order->fulfillment_status)) }}</span>
                         </div>
                     </div>
                 @endif
@@ -608,7 +613,12 @@
                     'shipped': 'shipped',
                     'cancelled': 'cancelled',
                     'failed': 'cancelled',
-                    'exception': 'cancelled'
+                    'exception': 'cancelled',
+                    'billing_pending': 'billing-pending',
+                    'billing_required': 'billing-pending',
+                    'billing_issue': 'billing-pending',
+                    'payment_pending': 'billing-pending',
+                    'payment_required': 'billing-pending'
                 };
                 return classMap[status] || status.replace(/_/g, '-');
             }

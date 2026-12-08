@@ -140,6 +140,9 @@ class CrmController extends Controller
             case 'crm.orders':
                 return [$dashboardCrumb, ['label' => 'Orders / Jobs', 'url' => null]];
 
+            case 'crm.transactions':
+                return [$dashboardCrumb, ['label' => 'Transactions', 'url' => null]];
+
             case 'crm.job-detail':
                 return [
                     $dashboardCrumb,
@@ -2285,6 +2288,51 @@ class CrmController extends Controller
   
 
     /**
+     * Show recorded Square charges and their billing breakdowns.
+     */
+    public function transactions(Request $request): View
+    {
+        $data = $this->prepareViewData();
+        $squareCharges = BillingCharge::query()
+            ->where('meta->payment_provider', 'square')
+            ->where('status', 'accepted')
+            ->whereNotNull('meta->square_payment_id')
+            ->where('meta->square_payment_id', '<>', '');
+
+        $validated = $request->validate([
+            'search' => ['nullable', 'string', 'max:100'],
+        ]);
+        $search = trim($validated['search'] ?? '');
+
+        if ($search !== '') {
+            $squareCharges->where(function ($query) use ($search) {
+                $query->where('meta->square_payment_id', 'like', '%' . $search . '%')
+                    ->orWhereHas('order', function ($orderQuery) use ($search) {
+                        $orderQuery->where('order_number', 'like', '%' . $search . '%')
+                            ->orWhere('shopify_order_id', 'like', '%' . $search . '%');
+                    });
+
+                if (ctype_digit($search)) {
+                    $query->orWhere('id', (int) $search)
+                        ->orWhere('order_id', (int) $search)
+                        ->orWhereHas('order.jobs', function ($jobQuery) use ($search) {
+                            $jobQuery->where('id', (int) $search);
+                        });
+                }
+            });
+        }
+
+        $data['search'] = $search;
+        $data['squareTransactions'] = (clone $squareCharges)
+            ->with(['shop', 'order.jobs'])
+            ->orderByDesc('created_at')
+            ->paginate(25)
+            ->withQueryString();
+
+        return view('crm.transactions', $data);
+    }
+
+    /**
      * Show reports & analytics page.
      */
     public function reports(Request $request): View
@@ -2789,9 +2837,16 @@ class CrmController extends Controller
         try {
             if ($type === 'job') {
                 $job = Job::findOrFail($id);
-                $job->update([
-                    'status' => $status,
-                ]);
+                DB::transaction(function () use ($job, $status) {
+                    $job->update(['status' => $status]);
+
+                    if ($job->order) {
+                        $job->order->update([
+                            'status' => $status,
+                            'fulfillment_status' => $status,
+                        ]);
+                    }
+                });
     
                 AdminActivityLog::logActivity(
                     auth()->id(),
@@ -2811,6 +2866,7 @@ class CrmController extends Controller
             if ($type === 'order') {
                 $order = Order::findOrFail($id);
                 $order->update([
+                    'status' => $status,
                     'fulfillment_status' => $status,
                 ]);
     

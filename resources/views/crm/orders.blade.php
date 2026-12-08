@@ -492,8 +492,13 @@
                                 </div>
                             </div>
                             <div class="lead-description">Order #{{ $job->order_id }} - {{ $job->job_type }}</div>
+                            @php
+                                $rawJobStatus = strtolower((string) ($job->status ?? 'pending'));
+                                $isBillingPending = str_contains($rawJobStatus, 'billing')
+                                    || in_array($rawJobStatus, ['payment_pending', 'payment_required'], true);
+                            @endphp
                             <div class="lead-tags">
-                                <span class="status-badge status-pending">{{ strtoupper(str_replace('_', ' ', $job->status)) }}</span>
+                                <span class="status-badge {{ $isBillingPending ? 'status-billing-pending' : 'status-pending' }}">{{ strtoupper(str_replace('_', ' ', $job->status)) }}</span>
                                 <span class="status-badge tag-muted">{{ $job->job_type }}</span>
                             </div>
                         </div>
@@ -762,7 +767,10 @@
                                     ? 'pending'
                                     : $rawJobStatus);
 
-                            $jobStatusClass = str_replace('_', '-', $jobStatus);
+                            $jobStatusClass = str_contains($rawJobStatus, 'billing')
+                                || in_array($rawJobStatus, ['payment_pending', 'payment_required'], true)
+                                    ? 'billing-pending'
+                                    : str_replace('_', '-', $jobStatus);
 
                             $jobStatusLabel = match ($jobStatus) {
                                 'pending' => 'NEW',
