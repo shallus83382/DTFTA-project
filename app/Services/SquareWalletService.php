@@ -12,6 +12,7 @@ use Square\Customers\Requests\CreateCustomerRequest;
 use Square\Environments;
 use Square\Exceptions\SquareApiException;
 use Square\Payments\Requests\CreatePaymentRequest;
+use Square\Payments\Requests\ListPaymentsRequest;
 use Square\SquareClient;
 use Square\Types\Card;
 use Square\Types\Money;
@@ -19,6 +20,7 @@ use Square\Types\Money;
 class SquareWalletService
 {
     private ?SquareClient $client = null;
+    private ?string $clientConfigurationFingerprint = null;
 
     public function isConfigured(): bool
     {
@@ -28,6 +30,70 @@ class SquareWalletService
     public function isWalletBillingEnabled(): bool
     {
         return (bool) config('services.square.wallet_billing_enabled', true);
+    }
+
+    /**
+     * Fetch completed Square payments that are linked to local DTFTA billing charges.
+     *
+     * @param array<string, array<int, int>> $chargeIdsByPaymentId
+     * @return array<int, array{payment_id: string, status: string, created_at: ?string, amount_minor: ?int, currency: ?string}>
+     */
+    public function listCompletedPaymentsForCharges(
+        array $chargeIdsByPaymentId,
+        string $beginTime,
+        string $endTime,
+    ): array {
+        if (!$this->isConfigured()) {
+            throw new \RuntimeException('Square access token is not configured.');
+        }
+
+        $locationId = trim((string) config('services.square.location_id', ''));
+        if ($locationId === '') {
+            throw new \RuntimeException('Square location ID is not configured.');
+        }
+
+        if ($chargeIdsByPaymentId === []) {
+            return [];
+        }
+
+        $remainingPaymentIds = array_fill_keys(array_keys($chargeIdsByPaymentId), true);
+        $matchedPayments = [];
+        $payments = $this->client()->payments->list(new ListPaymentsRequest([
+            'locationId' => $locationId,
+            'beginTime' => $beginTime,
+            'endTime' => $endTime,
+            'sortOrder' => 'DESC',
+            'limit' => 100,
+        ]));
+
+        foreach ($payments as $payment) {
+            $paymentId = $payment->getId();
+            if (!$paymentId || !isset($remainingPaymentIds[$paymentId])) {
+                continue;
+            }
+
+            if (strtoupper((string) $payment->getStatus()) === 'COMPLETED') {
+                $money = $payment->getTotalMoney() ?? $payment->getAmountMoney();
+                $paymentData = [
+                    'payment_id' => $paymentId,
+                    'status' => (string) $payment->getStatus(),
+                    'created_at' => $payment->getCreatedAt(),
+                    'amount_minor' => $money?->getAmount(),
+                    'currency' => $money?->getCurrency(),
+                ];
+
+                foreach ($chargeIdsByPaymentId[$paymentId] as $chargeId) {
+                    $matchedPayments[$chargeId] = $paymentData;
+                }
+            }
+
+            unset($remainingPaymentIds[$paymentId]);
+            if ($remainingPaymentIds === []) {
+                break;
+            }
+        }
+
+        return $matchedPayments;
     }
 
     /**
@@ -425,17 +491,19 @@ class SquareWalletService
 
     private function client(): SquareClient
     {
-        if ($this->client) {
+        $token = (string) config('services.square.access_token', '');
+        $environment = strtolower((string) config('services.square.environment', 'sandbox'));
+        $configurationFingerprint = hash('sha256', $token . "\0" . $environment);
+        if ($this->client && $this->clientConfigurationFingerprint === $configurationFingerprint) {
             return $this->client;
         }
 
-        $token = (string) config('services.square.access_token', '');
-        $environment = strtolower((string) config('services.square.environment', 'sandbox'));
         $baseUrl = $environment === 'production'
             ? Environments::Production->value
             : Environments::Sandbox->value;
 
         $this->client = new SquareClient($token, null, ['baseUrl' => $baseUrl]);
+        $this->clientConfigurationFingerprint = $configurationFingerprint;
 
         return $this->client;
     }

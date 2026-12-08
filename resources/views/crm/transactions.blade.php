@@ -78,6 +78,24 @@
             width: 100%;
         }
 
+        .square-transactions-error {
+            background: rgba(239, 68, 68, 0.12);
+            border: 1px solid rgba(248, 113, 113, 0.4);
+            border-radius: 8px;
+            color: #fecaca;
+            margin-bottom: 14px;
+            padding: 10px 12px;
+        }
+
+        .square-transactions-environment {
+            background: rgba(245, 158, 11, 0.1);
+            border: 1px solid rgba(251, 191, 36, 0.35);
+            border-radius: 8px;
+            color: #fde68a;
+            margin-bottom: 14px;
+            padding: 10px 12px;
+        }
+
         .transactions-table {
             min-width: 1050px;
             width: 100%;
@@ -195,6 +213,16 @@
                 @endif
             </form>
 
+            <!-- @if($squareEnvironment !== 'production')
+                <div class="square-transactions-environment" role="status">
+                    Square is configured for {{ ucfirst($squareEnvironment) }}. Set SQUARE_ENVIRONMENT=production to view live account payments.
+                </div>
+            @endif -->
+
+            @if($squareError)
+                <div class="square-transactions-error" role="alert">{{ $squareError }}</div>
+            @endif
+
             <div class="transactions-table-wrap">
                 <table class="jobs-table transactions-table">
                     <thead>
@@ -203,9 +231,7 @@
                             <th>Order ID</th>
                             <th>Job Card ID</th>
                             <th>Square Payment ID</th>
-                            <th>Amount</th>
-                            <th>Variant</th>
-                            <th>Print Areas</th>
+                            <th>Square Amount Received</th>
                             <th>Date</th>
                             <th>Payment Status</th>
                         </tr>
@@ -213,9 +239,11 @@
                     <tbody>
                         @forelse($squareTransactions as $charge)
                             @php
-                                $breakdown = (array) data_get($charge->meta, 'breakdown', []);
-                                $currency = strtoupper((string) ($charge->currency ?: 'USD'));
-                                $paymentId = data_get($charge->meta, 'square_payment_id');
+                                $squarePayment = $squarePaymentsByChargeId[$charge->id] ?? [];
+                                $currency = strtoupper((string) ($squarePayment['currency'] ?? $charge->currency ?? 'USD'));
+                                $paymentId = $squarePayment['payment_id'] ?? '';
+                                $paymentAmountMinor = $squarePayment['amount_minor'] ?? null;
+                                $paymentCreatedAt = $squarePayment['created_at'] ?? null;
                                 $jobs = $charge->order ? $charge->order->jobs : collect();
                             @endphp
                             <tr>
@@ -238,15 +266,21 @@
                                     @endforelse
                                 </td>
                                 <td><span class="transaction-payment-id">{{ $paymentId }}</span></td>
-                                <td>{{ $formatAmount($charge->amount, $currency) }}</td>
-                                <td>{{ array_key_exists('subtotal', $breakdown) ? $formatAmount($breakdown['subtotal'], $currency) : '—' }}</td>
-                                <td>{{ array_key_exists('print_areas', $breakdown) ? $formatAmount($breakdown['print_areas'], $currency) : '—' }}</td>
-                                <td>{{ optional($charge->created_at)->format('M j, Y g:i A') ?? '—' }}</td>
-                                <td><span class="transaction-status">{{ str_replace('_', ' ', $charge->status) }}</span></td>
+                                <td>{{ $paymentAmountMinor !== null ? $formatAmount($paymentAmountMinor / 100, $currency) : '—' }}</td>
+                                <td>{{ $paymentCreatedAt ? \Illuminate\Support\Carbon::parse($paymentCreatedAt)->format('M j, Y g:i A') : '—' }}</td>
+                                <td><span class="transaction-status">{{ ucfirst(strtolower($squarePayment['status'] ?? 'unknown')) }}</span></td>
                             </tr>
                         @empty
                             <tr>
-                                <td colspan="9" class="transactions-empty">No matching Square transactions found.</td>
+                                <td colspan="7" class="transactions-empty">
+                                        @if($squareError)
+                                            Square transactions could not be loaded.
+                                        @elseif(!$hasLinkedOrderCharges)
+                                            No accepted Square charges are linked to DTFTA orders yet. Create a DTFTA order charge while this Square environment is selected to test it.
+                                        @else
+                                            No completed payments in this Square environment matched the linked DTFTA orders.
+                                        @endif
+                                </td>
                             </tr>
                         @endforelse
                     </tbody>

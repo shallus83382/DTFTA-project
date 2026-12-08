@@ -28,6 +28,8 @@ use App\Models\ProductVariant;
 use App\Models\CustomProduct;
 use App\Models\Artwork;
 use App\Services\BillingService;
+use App\Services\SquareWalletService;
+use Square\Exceptions\SquareException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
@@ -2290,19 +2292,77 @@ class CrmController extends Controller
     /**
      * Show recorded Square charges and their billing breakdowns.
      */
-    public function transactions(Request $request): View
+    public function transactions(Request $request, SquareWalletService $squareWalletService): View
     {
         $data = $this->prepareViewData();
-        $squareCharges = BillingCharge::query()
+        $localSquareCharges = BillingCharge::query()
             ->where('meta->payment_provider', 'square')
             ->where('status', 'accepted')
+            ->whereNotNull('order_id')
             ->whereNotNull('meta->square_payment_id')
             ->where('meta->square_payment_id', '<>', '');
 
         $validated = $request->validate([
             'search' => ['nullable', 'string', 'max:100'],
         ]);
-        $search = trim($validated['search'] ?? '');
+        $search = trim((string) ($validated['search'] ?? ''));
+
+        $chargeIdsByPaymentId = [];
+        $oldestChargeAt = null;
+        foreach ((clone $localSquareCharges)->get(['id', 'meta', 'created_at']) as $charge) {
+            $paymentId = trim((string) data_get($charge->meta, 'square_payment_id', ''));
+            if ($paymentId === '') {
+                continue;
+            }
+
+            $chargeIdsByPaymentId[$paymentId][] = (int) $charge->id;
+            if ($charge->created_at && (!$oldestChargeAt || $charge->created_at->lt($oldestChargeAt))) {
+                $oldestChargeAt = $charge->created_at;
+            }
+        }
+
+        $squarePaymentsByChargeId = [];
+        $squareError = null;
+        if ($chargeIdsByPaymentId !== []) {
+            $paymentIds = array_keys($chargeIdsByPaymentId);
+            sort($paymentIds);
+            $locationId = trim((string) config('services.square.location_id', ''));
+            $environment = strtolower((string) config('services.square.environment', 'sandbox'));
+            $cacheKey = 'crm.square.dtfta-payments.' . hash(
+                'sha256',
+                $locationId . '|' . $environment . '|' .
+                    hash('sha256', (string) config('services.square.access_token', '')) . '|' .
+                    implode('|', $paymentIds)
+            );
+            $beginTime = ($oldestChargeAt ?: now()->subYear())->copy()->subMinutes(5)->toRfc3339String();
+
+            try {
+                $squarePaymentsByChargeId = Cache::remember(
+                    $cacheKey,
+                    now()->addMinute(),
+                    fn () => $squareWalletService->listCompletedPaymentsForCharges(
+                        $chargeIdsByPaymentId,
+                        $beginTime,
+                        now()->addMinute()->toRfc3339String()
+                    )
+                );
+            } catch (SquareException $exception) {
+                Log::error('Unable to load DTFTA order payments from Square.', [
+                    'message' => $exception->getMessage(),
+                ]);
+                $squareError = 'Unable to load transactions from Square. Check the Square access token, environment, location, and PAYMENTS_READ permission.';
+            } catch (\RuntimeException $exception) {
+                Log::error('Square transaction integration is not configured.', [
+                    'message' => $exception->getMessage(),
+                ]);
+                $squareError = 'Square transaction access is not configured. Check the Square access token and location.';
+            }
+        }
+
+        $squareCharges = BillingCharge::query()
+            ->whereIn('id', array_keys($squarePaymentsByChargeId))
+            ->where('meta->payment_provider', 'square')
+            ->where('status', 'accepted');
 
         if ($search !== '') {
             $squareCharges->where(function ($query) use ($search) {
@@ -2323,6 +2383,10 @@ class CrmController extends Controller
         }
 
         $data['search'] = $search;
+        $data['squareError'] = $squareError;
+        $data['squareEnvironment'] = strtolower((string) config('services.square.environment', 'sandbox'));
+        $data['hasLinkedOrderCharges'] = $chargeIdsByPaymentId !== [];
+        $data['squarePaymentsByChargeId'] = $squarePaymentsByChargeId;
         $data['squareTransactions'] = (clone $squareCharges)
             ->with(['shop', 'order.jobs'])
             ->orderByDesc('created_at')
