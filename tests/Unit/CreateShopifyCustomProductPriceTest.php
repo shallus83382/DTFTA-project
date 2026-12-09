@@ -48,6 +48,31 @@ class CreateShopifyCustomProductPriceTest extends TestCase
         ], collect([$this->variant(1, 'Black', 'M', '13.00')]));
     }
 
+    public function test_only_selected_variant_skus_are_included_in_the_publish_payload(): void
+    {
+        $context = $this->buildPayloadContext([
+            'selectedVariantSkus' => ['TEST-White-M'],
+        ], collect([
+            $this->variant(1, 'Black', 'S', '12.00'),
+            $this->variant(2, 'White', 'M', '14.00'),
+        ]));
+
+        $this->assertSame(['TEST-White-M'], array_column($context['variants'], 'sku'));
+        $this->assertSame([
+            ['name' => 'Color', 'values' => ['White']],
+            ['name' => 'Size', 'values' => ['M']],
+        ], $context['payload']['options']);
+    }
+
+    public function test_selected_variant_skus_must_match_an_active_product_variant(): void
+    {
+        $this->expectException(ValidationException::class);
+
+        $this->buildPayloadContext([
+            'selectedVariantSkus' => ['NOT-A-PRODUCT-SKU'],
+        ], collect([$this->variant(1, 'Black', 'M', '13.00')]));
+    }
+
     private function buildPayloadContext(array $validated, Collection $variants): array
     {
         $product = new Product;

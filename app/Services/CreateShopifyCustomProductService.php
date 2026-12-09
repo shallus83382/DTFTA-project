@@ -718,6 +718,8 @@ class CreateShopifyCustomProductService
             'productKey' => ['nullable', 'string', 'max:255'],
             'title' => ['nullable', 'string', 'max:255'],
             'selectedColor' => ['nullable', 'string', 'max:100'],
+            'selectedVariantSkus' => ['sometimes', 'array', 'min:1'],
+            'selectedVariantSkus.*' => ['required', 'string', 'max:255'],
             'selectedSize' => ['required_with:retailPrice', 'nullable', 'string', 'max:32'],
             'retailPrice' => ['required_with:selectedSize', 'nullable', 'numeric', 'min:0', 'max:999999.99', 'decimal:0,2'],
             'variantPrices' => ['sometimes', 'array', 'min:1'],
@@ -799,8 +801,44 @@ class CreateShopifyCustomProductService
         $status = 'DRAFT';
         $tags = array_values(array_filter([$product->category, $product->brand]));
 
-        $colors = $productVariants->pluck('color')->filter()->unique()->values()->all();
-        $sizes = $productVariants->pluck('size')->filter()->unique()->values()->all();
+        $variantRetailPrices = $this->resolveVariantRetailPrices($validated, $productVariants);
+        $selectedRetailPrice = $variantRetailPrices === null
+            ? $this->resolveSelectedRetailPrice($validated, $productVariants)
+            : null;
+
+        $variantsForCreation = $productVariants;
+        if (array_key_exists('selectedVariantSkus', $validated)) {
+            $selectedSkuList = array_map(
+                fn ($sku) => strtoupper(trim((string) $sku)),
+                $validated['selectedVariantSkus']
+            );
+            $selectedSkuCounts = $productVariants
+                ->countBy(fn ($variant) => strtoupper(trim((string) $variant->sku)));
+
+            if (
+                in_array('', $selectedSkuList, true) ||
+                count(array_unique($selectedSkuList)) !== count($selectedSkuList) ||
+                collect($selectedSkuList)->contains(
+                    fn ($sku) => $selectedSkuCounts->get($sku, 0) !== 1
+                )
+            ) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'selectedVariantSkus' => [
+                        'Selected variants must match unique active product variant SKUs.',
+                    ],
+                ]);
+            }
+
+            $selectedSkuLookup = array_fill_keys($selectedSkuList, true);
+            $variantsForCreation = $productVariants
+                ->filter(fn ($variant) => isset(
+                    $selectedSkuLookup[strtoupper(trim((string) $variant->sku))]
+                ))
+                ->values();
+        }
+
+        $colors = $variantsForCreation->pluck('color')->filter()->unique()->values()->all();
+        $sizes = $variantsForCreation->pluck('size')->filter()->unique()->values()->all();
 
         $options = array_values(array_filter([
             ! empty($colors) ? [
@@ -813,12 +851,8 @@ class CreateShopifyCustomProductService
             ] : null,
         ]));
 
-        $variantRetailPrices = $this->resolveVariantRetailPrices($validated, $productVariants);
-        $selectedRetailPrice = $variantRetailPrices === null
-            ? $this->resolveSelectedRetailPrice($validated, $productVariants)
-            : null;
         $selectedSize = $validated['selectedSize'] ?? null;
-        $variants = $productVariants->map(function ($variant) use (
+        $variants = $variantsForCreation->map(function ($variant) use (
             $product,
             $variantRetailPrices,
             $selectedRetailPrice,
@@ -872,7 +906,7 @@ class CreateShopifyCustomProductService
             $product,
             $shopId,
             $printAreas,
-            $productVariants
+            $variantsForCreation
         );
 
         $shopifyArtwork = collect($artworks)
