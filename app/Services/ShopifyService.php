@@ -15,7 +15,7 @@ class ShopifyService
      */
     private function apiVersion(): string
     {
-        return (string) config('services.shopify.api_version', '2025-10');
+        return (string) config('services.shopify.api_version', '2026-10');
     }
 
     /**
@@ -1217,6 +1217,25 @@ class ShopifyService
         return Str::afterLast($gid, '/');
     }
 
+    private function normalizeShopifyLocationId(string $locationId): ?string
+    {
+        $locationId = trim($locationId);
+        $locationPrefix = 'gid://shopify/Location/';
+
+        if (ctype_digit($locationId)) {
+            return $locationPrefix . $locationId;
+        }
+
+        if (
+            str_starts_with($locationId, $locationPrefix)
+            && ctype_digit(substr($locationId, strlen($locationPrefix)))
+        ) {
+            return $locationId;
+        }
+
+        return null;
+    }
+
     private function buildWeightBasedMethodDefinition(
         string $name,
         float $amount,
@@ -1408,11 +1427,20 @@ class ShopifyService
                         'data' => $payload,
                     ];
                 }
+
+                $profile = $payload['profile'] ?? null;
+                if (!is_array($profile) || empty($profile['id'])) {
+                    return [
+                        'success' => false,
+                        'message' => 'Shopify did not return a delivery profile ID.',
+                        'data' => $payload,
+                    ];
+                }
         
                 return [
                     'success' => true,
                     'message' => 'Delivery profile created successfully',
-                    'data' => $payload['profile'] ?? null,
+                    'data' => $profile,
                 ];
             } catch (\Throwable $e) {
                 Log::error('createDeliveryProfile exception', [
@@ -2421,7 +2449,6 @@ class ShopifyService
         }
 
         $servicePrefix = 'gid://shopify/FulfillmentService/';
-        $locationPrefix = 'gid://shopify/Location/';
         $servicesResult = $this->request(
             $shopId,
             'GET',
@@ -2472,12 +2499,21 @@ class ShopifyService
         }
 
         $serviceLegacyId = trim((string) data_get($service, 'id', ''));
-        $locationId = trim((string) data_get($service, 'location_id', ''));
-        if ($serviceLegacyId === '' || !ctype_digit($serviceLegacyId) || $locationId === '') {
+        $rawLocationId = trim((string) data_get($service, 'location_id', ''));
+        if ($serviceLegacyId === '' || !ctype_digit($serviceLegacyId) || $rawLocationId === '') {
             return [
                 'success' => false,
                 'status' => 422,
                 'message' => 'Shopify did not return the ID and location for the DTFTA Fulfillment Service.',
+            ];
+        }
+
+        $locationId = $this->normalizeShopifyLocationId($rawLocationId);
+        if ($locationId === null) {
+            return [
+                'success' => false,
+                'status' => 422,
+                'message' => 'Shopify returned an invalid DTFTA Fulfillment Service location ID.',
             ];
         }
 
@@ -2495,16 +2531,6 @@ class ShopifyService
         if ($shop->fulfillment_service_id !== $serviceId) {
             $shop->fulfillment_service_id = $serviceId;
             $shop->save();
-        }
-
-        if (ctype_digit($locationId)) {
-            $locationId = $locationPrefix . $locationId;
-        } elseif (!str_starts_with($locationId, $locationPrefix)) {
-            return [
-                'success' => false,
-                'status' => 422,
-                'message' => 'Shopify returned an invalid DTFTA Fulfillment Service location ID.',
-            ];
         }
 
         return [
@@ -2828,7 +2854,7 @@ class ShopifyService
     }
 
     /**
-     * provisionShopOnInstall - Perform necessary setup for a shop when the app is installed, including creating a fulfillment service and registering required webhooks. This is used to prepare the shop for using the app's features.
+     * Provision the fulfillment service and delivery profile for an installed shop.
      */
     public function provisionShopOnInstall(int $shopId, ?string $baseUrl = null): array
     {
@@ -2868,7 +2894,7 @@ class ShopifyService
         // =============================
         // Fulfillment Service
         // =============================
-        if (empty($shop->fulfillment_service_id) || empty($shop->location_id)) {
+        if (empty($shop->fulfillment_service_id)) {
             Log::info('Creating fulfillment service', ['shop_id' => $shopId]);
     
             $serviceResult = $this->createFulfillmentService(
@@ -2895,41 +2921,85 @@ class ShopifyService
     
             $service = $serviceResult['data'] ?? [];
     
-            $shop->fulfillment_service_id = !empty($service['id'])
-                ? "gid://shopify/FulfillmentService/{$service['id']}"
-                : $shop->fulfillment_service_id;
-    
-            $shop->location_id = !empty($service['location_id'])
-                ? "gid://shopify/Location/{$service['location_id']}"
-                : $shop->location_id;
+            $serviceId = trim((string) ($service['id'] ?? ''));
+            if ($serviceId !== '') {
+                $shop->fulfillment_service_id = str_starts_with($serviceId, 'gid://')
+                    ? $serviceId
+                    : "gid://shopify/FulfillmentService/{$serviceId}";
+            }
+
+            $shop->location_id = null;
+            $locationId = trim((string) ($service['location_id'] ?? ''));
+            if ($locationId !== '') {
+                $normalizedLocationId = $this->normalizeShopifyLocationId($locationId);
+                if ($normalizedLocationId === null) {
+                    Log::warning('Shopify returned an invalid fulfillment service location ID', [
+                        'shop_id' => $shopId,
+                    ]);
+                } else {
+                    $shop->location_id = $normalizedLocationId;
+                }
+            }
     
             $shop->save();
 
-
-    
             Log::info('Fulfillment service saved', [
                 'shop_id' => $shopId,
                 'fulfillment_service_id' => $shop->fulfillment_service_id,
                 'location_id' => $shop->location_id,
             ]);
-
-            $service = FulfillmentService::withTrashed()->firstOrNew(['shop_id' => $shop->id]);
-        
-                if ($service->exists && $service->trashed()) {
-                    $service->restore();
-                }
-                
-                $service->fill([
-                    'service_id' => basename($shop->fulfillment_service_id),
-                    'shopify_fulfillment_service_id' => $shop->fulfillment_service_id,
-                    'shopify_location_id' => $shop->location_id,
-                    'name' => FulfillmentService::DEFAULT_NAME,
-                    'status' => FulfillmentService::STATUS_ACTIVE,
-                    'tracking_support' => true,
-                ]);
-                
-                $service->save();
         }
+
+        if (empty($shop->fulfillment_service_id) || empty($shop->location_id)) {
+            $locationResult = $this->getFulfillmentServiceLocationId($shopId);
+            if (!($locationResult['success'] ?? false)) {
+                Log::error('Unable to resolve fulfillment service location', [
+                    'shop_id' => $shopId,
+                    'result' => $locationResult,
+                ]);
+
+                return [
+                    'success' => false,
+                    'message' => $locationResult['message']
+                        ?? 'Unable to resolve the fulfillment service location.',
+                    'data' => [
+                        'fulfillment_service_id' => $shop->fulfillment_service_id,
+                    ],
+                ];
+            }
+
+            $shop->refresh();
+            $shop->location_id = (string) data_get($locationResult, 'data.location_id', '');
+            $shop->save();
+        }
+
+        if (empty($shop->fulfillment_service_id) || empty($shop->location_id)) {
+            Log::error('Fulfillment service location is unavailable', ['shop_id' => $shopId]);
+
+            return [
+                'success' => false,
+                'message' => 'Shopify did not provide a fulfillment service ID and location.',
+                'data' => [
+                    'fulfillment_service_id' => $shop->fulfillment_service_id,
+                    'location_id' => $shop->location_id,
+                ],
+            ];
+        }
+
+        $service = FulfillmentService::withTrashed()->firstOrNew(['shop_id' => $shop->id]);
+        if ($service->exists && $service->trashed()) {
+            $service->restore();
+        }
+
+        $service->fill([
+            'service_id' => basename($shop->fulfillment_service_id),
+            'shopify_fulfillment_service_id' => $shop->fulfillment_service_id,
+            'shopify_location_id' => $shop->location_id,
+            'name' => FulfillmentService::DEFAULT_NAME,
+            'status' => FulfillmentService::STATUS_ACTIVE,
+            'tracking_support' => true,
+        ]);
+        $service->save();
     
         // =============================
         // Carrier Service / CCS detection
@@ -2945,58 +3015,38 @@ class ShopifyService
     
             $carrierUserErrors = data_get($carrierServiceResult, 'data.carrierServiceCreate.userErrors', []);
             $carrierErrorMessage = $carrierUserErrors[0]['message'] ?? null;
-    
-            if (!empty($carrierUserErrors)) {
-                if (is_string($carrierErrorMessage) && str_contains($carrierErrorMessage, 'Carrier Calculated Shipping must be enabled')) {
-                    $useFallbackRate = true;
-                    $fallbackReason = $carrierErrorMessage;
-    
-                    Log::warning('CCS not enabled, falling back to flat Standard rate', [
+
+            $carrierService = data_get($carrierServiceResult, 'data.carrierServiceCreate.carrierService', []);
+            $carrierServiceId = $carrierService['id'] ?? null;
+            $carrierCreated = (bool) ($carrierServiceResult['success'] ?? false);
+
+            if (!empty($carrierUserErrors) || !$carrierCreated || empty($carrierServiceId)) {
+                $useFallbackRate = true;
+                $fallbackReason = is_string($carrierErrorMessage) && trim($carrierErrorMessage) !== ''
+                    ? trim($carrierErrorMessage)
+                    : ($carrierServiceResult['message'] ?? null);
+                $fallbackReason = is_string($fallbackReason) && trim($fallbackReason) !== ''
+                    ? trim($fallbackReason)
+                    : (empty($carrierServiceId)
+                        ? 'Carrier service ID missing from Shopify response'
+                        : 'Carrier service unavailable');
+
+                Log::warning(
+                    'Carrier service unavailable. Continuing with weight-based shipping profile.',
+                    [
                         'shop_id' => $shopId,
-                        'user_errors' => $carrierUserErrors,
-                    ]);
-                } else {
-                    Log::error('Carrier service returned user errors', [
-                        'shop_id' => $shopId,
-                        'user_errors' => $carrierUserErrors,
+                        'reason' => $fallbackReason,
                         'result' => $carrierServiceResult,
-                    ]);
-    
-                    return [
-                        'success' => false,
-                        'message' => $carrierErrorMessage ?? 'Failed to create carrier service',
-                        'data' => [
-                            'fulfillment_service' => $serviceResult['data'] ?? null,
-                            'carrier_service' => data_get($carrierServiceResult, 'data.carrierServiceCreate.carrierService'),
-                        ],
-                    ];
-                }
-            } elseif (!($carrierServiceResult['success'] ?? false)) {
-                Log::error('Carrier service request failed', [
-                    'shop_id' => $shopId,
-                    'result' => $carrierServiceResult,
-                ]);
-    
-                return [
-                    'success' => false,
-                    'message' => $carrierServiceResult['message'] ?? 'Failed to create carrier service',
-                    'data' => [
-                        'fulfillment_service' => $serviceResult['data'] ?? null,
-                        'carrier_service' => $carrierServiceResult['data'] ?? null,
-                    ],
-                ];
+                    ]
+                );
             } else {
-                $carrierService = data_get($carrierServiceResult, 'data.carrierServiceCreate.carrierService', []);
-    
-                if (!empty($carrierService['id'])) {
-                    $shop->carrier_service_id = (string) $carrierService['id'];
-                    $shop->save();
-    
-                    Log::info('Carrier service saved', [
-                        'shop_id' => $shopId,
-                        'carrier_service_id' => $shop->carrier_service_id,
-                    ]);
-                }
+                $shop->carrier_service_id = (string) $carrierServiceId;
+                $shop->save();
+
+                Log::info('Carrier service saved', [
+                    'shop_id' => $shopId,
+                    'carrier_service_id' => $shop->carrier_service_id,
+                ]);
             }
         } else {
             Log::info('Carrier service already exists; using weight-based delivery profile default', [
@@ -3149,23 +3199,7 @@ class ShopifyService
                     'used_fallback_rate' => $deliveryProfileUsedWeightBasedDefault,
                 ]);
             }
-        } else {
-            Log::warning('Skipping delivery profile setup because location_id is missing', [
-                'shop_id' => $shopId,
-            ]);
         }
-    
-        // =============================
-        // Webhooks
-        // =============================
-        // Log::info('Registering webhooks', ['shop_id' => $shopId]);
-    
-        // $webhooks = $this->ensureRequiredWebhooks($shopId, $baseUrl);
-    
-        // Log::info('Webhook result', [
-        //     'shop_id' => $shopId,
-        //     'result' => $webhooks,
-        // ]);
     
         Log::info('Provision completed', [
             'shop_id' => $shopId,
@@ -3176,13 +3210,12 @@ class ShopifyService
         return [
             'success' =>
                 ($serviceResult ? (bool) ($serviceResult['success'] ?? false) : true) &&
-                ($deliveryProfileResult ? (bool) ($deliveryProfileResult['success'] ?? false) : true) &&
-                (bool) ($webhooks['success'] ?? false),
+                ($deliveryProfileResult ? (bool) ($deliveryProfileResult['success'] ?? false) : true),
             'data' => [
                 'fulfillment_service' => $serviceResult['data'] ?? null,
                 'carrier_service' => data_get($carrierServiceResult, 'data.carrierServiceCreate.carrierService'),
                 'delivery_profile' => $deliveryProfileResult['data'] ?? null,
-                'webhooks' => $webhooks['data'] ?? [],
+                'webhooks' => [],
                 'used_fallback_rate' => $deliveryProfileUsedWeightBasedDefault,
                 'fallback_reason' => $fallbackReason,
             ],

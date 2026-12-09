@@ -48,7 +48,7 @@ return [
         'api_key' => env('SHOPIFY_API_KEY', ''),
         'api_password' => env('SHOPIFY_API_PASSWORD', ''),
         'api_secret' => env('SHOPIFY_API_SECRET', env('SHOPIFY_API_PASSWORD', '')),
-        'api_version' => env('SHOPIFY_API_VERSION', '2025-10'),
+        'api_version' => env('SHOPIFY_API_VERSION', '2026-10'),
         'webhook_api_version' => env('SHOPIFY_WEBHOOK_API_VERSION', '2026-04'),
         'scopes' => env('SHOPIFY_SCOPES', 'read_orders,write_fulfillments,read_assigned_fulfillment_orders,write_assigned_fulfillment_orders,write_third_party_fulfillment_orders'),
         'billing' => [

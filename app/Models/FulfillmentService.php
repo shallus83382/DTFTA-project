@@ -15,6 +15,8 @@ class FulfillmentService extends Model
     protected $fillable = [
         'shop_id',
         'service_id',
+        'shopify_fulfillment_service_id',
+        'shopify_location_id',
         'name',
         'status',
         'tracking_support',
