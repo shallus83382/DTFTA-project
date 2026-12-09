@@ -143,13 +143,13 @@ return [
             'visible' => true,
             'roles' => ['admin', 'manager', 'user'],
         ],
-        //  [
-        //     'label' => 'Transactions',
-        //     'route' => 'crm.transactions',
-        //     'icon' => 'nav-icon-reports',
-        //     'visible' => true,
-        //     'roles' => ['admin', 'manager'],
-        // ],
+         [
+            'label' => 'Transactions',
+            'route' => 'crm.transactions',
+            'icon' => 'nav-icon-reports',
+            'visible' => true,
+            'roles' => ['admin', 'manager'],
+        ],
         [
             'label' => 'Reports',
             'route' => 'crm.reports',
