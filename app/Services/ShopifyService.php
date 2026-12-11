@@ -132,8 +132,6 @@ class ShopifyService
      */
     private function graphqlRequest(int $shopId, string $query, array $variables = []): array
     {
-
-
         $auth = $this->getShopAndToken($shopId);
         if (!$auth['success']) {
             return $auth;
@@ -5231,9 +5229,12 @@ class ShopifyService
 
                 foreach ($batch as $index => $variant) {
                     $variableName = "inventoryItemId{$index}";
+                    $idempotencyVariable = "idempotencyKey{$index}";
                     $variableDefinitions[] = "\${$variableName}: ID!";
+                    $variableDefinitions[] = "\${$idempotencyVariable}: String!";
                     $variables[$variableName] = $variant['inventoryItemId'];
-                    $fields[] = "activation{$index}: inventoryActivate(inventoryItemId: \${$variableName}, locationId: \$locationId) { inventoryLevel { id } userErrors { field message } }";
+                    $variables[$idempotencyVariable] = Str::uuid()->toString();
+                    $fields[] = "activation{$index}: inventoryActivate(inventoryItemId: \${$variableName}, locationId: \$locationId) @idempotent(key: \${$idempotencyVariable}) { inventoryLevel { id } userErrors { field message } }";
                 }
 
                 $mutation = 'mutation ActivateVariantsAtLocation('
@@ -5456,14 +5457,15 @@ class ShopifyService
             $inventoryItemId: ID!,
             $locationId: ID!,
             $available: Int,
-            $onHand: Int
+            $onHand: Int,
+            $idempotencyKey: String!
             ) {
             inventoryActivate(
                 inventoryItemId: $inventoryItemId,
                 locationId: $locationId,
                 available: $available,
                 onHand: $onHand
-            ) {
+            ) @idempotent(key: $idempotencyKey) {
                 inventoryLevel {
                 id
                 location {
@@ -5488,6 +5490,7 @@ class ShopifyService
                 'locationId' => $locationGid,
                 'available' => $available,
                 'onHand' => $onHand,
+                'idempotencyKey' => Str::uuid()->toString(),
             ]);
     
             if (!($activateResult['success'] ?? false)) {

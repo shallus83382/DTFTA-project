@@ -141,9 +141,25 @@ class ShopifyServiceBatchingTest extends TestCase
             str_contains($request->data()['query'] ?? '', 'inventoryActivate')
             && $request->data()['variables']['locationId'] === 'gid://shopify/Location/123'
         );
+        Http::assertSent(function (ClientRequest $request): bool {
+            $query = data_get($request->data(), 'query', '');
+            $variables = data_get($request->data(), 'variables', []);
+
+            return str_contains($query, 'ActivateVariantsAtLocation')
+                && str_contains(
+                    $query,
+                    'inventoryActivate(inventoryItemId: $inventoryItemId0, locationId: $locationId) '
+                    . '@idempotent(key: $idempotencyKey0)'
+                )
+                && preg_match('/^[0-9a-f-]{36}$/', $variables['idempotencyKey0'] ?? '') === 1;
+        });
         Http::assertSent(fn (ClientRequest $request): bool =>
             str_contains($request->data()['query'] ?? '', 'inventoryDeactivate')
             && $request->data()['variables']['inventoryLevelId0'] === 'gid://shopify/InventoryLevel/2000'
+        );
+        Http::assertSent(fn (ClientRequest $request): bool =>
+            str_contains(data_get($request->data(), 'query', ''), 'GetInventoryLevelsForVariants')
+            && !str_contains(data_get($request->data(), 'query', ''), '@idempotent')
         );
     }
 
