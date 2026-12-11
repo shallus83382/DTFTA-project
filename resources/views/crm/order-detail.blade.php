@@ -695,12 +695,6 @@
 
                 if (!orderId) return;
 
-                document.querySelectorAll('.ld-stepper .step').forEach(step => {
-                    step.classList.remove('active');
-                });
-
-                element.classList.add('active');
-
                 const id = orderId;
                 const type = 'order';
 
@@ -743,21 +737,17 @@
                             refreshActivityLog(id, type);
 
                             if (typeof showNotification === 'function') {
-                                showNotification('Status updated successfully', 'success');
+                                showNotification(data.message || 'Status updated successfully', 'success');
+                            } else if (window.crmAlert) {
+                                window.crmAlert(data.message || 'Status updated successfully', 'success');
                             }
                         } else {
                             window.crmAlert('Error updating status: ' + (data.message || 'Unknown error'), 'error');
-                            document.querySelectorAll('.ld-stepper .step').forEach(step => {
-                                step.classList.remove('active');
-                            });
                         }
                     })
                     .catch(error => {
                         console.error('Error:', error);
                         window.crmAlert('Error updating status', 'error');
-                        document.querySelectorAll('.ld-stepper .step').forEach(step => {
-                            step.classList.remove('active');
-                        });
                     });
             }
             function refreshActivityLog(id, type, page = 1) {

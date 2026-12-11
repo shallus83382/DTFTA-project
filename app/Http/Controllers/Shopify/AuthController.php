@@ -85,7 +85,7 @@ class AuthController extends Controller
     
         try {
             $versionsToTry = array_values(array_unique(array_filter([
-                (string) config('services.shopify.api_version', '2025-10'),
+                (string) config('services.shopify.api_version', '2026-10'),
                 (string) config('services.shopify.webhook_api_version', '2026-04'),
                 '2026-04',
             ])));
@@ -171,7 +171,7 @@ class AuthController extends Controller
             'shop_owner' => $payload['shop_owner'] ?? null,
             'shopify_access_token' => encrypt($token),
             'shopify_scopes' => (string) ($payload['shopify_scopes'] ?? config('services.shopify.scopes', '')),
-            'shopify_api_version' => config('services.shopify.api_version', '2025-10'),
+            'shopify_api_version' => config('services.shopify.api_version', '2026-10'),
             'shopify_webhook_api_version' => config('services.shopify.webhook_api_version', '2026-04'),
             'status' => $status,
             'billing_status' => 'inactive',

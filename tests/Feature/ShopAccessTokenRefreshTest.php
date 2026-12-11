@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Models\Shop;
 use App\Services\AppSignatureVerifier;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Request as ClientRequest;
 use Illuminate\Support\Facades\Http;
 use Tests\TestCase;
 
@@ -14,6 +15,8 @@ class ShopAccessTokenRefreshTest extends TestCase
 
     public function test_signed_refresh_validates_and_updates_only_the_shop_access_token(): void
     {
+        config(['services.shopify.api_version' => '2026-10']);
+
         $shop = Shop::create([
             'shop_domain' => 'token-refresh-test.myshopify.com',
             'shopify_access_token' => encrypt('old-token'),
@@ -48,6 +51,13 @@ class ShopAccessTokenRefreshTest extends TestCase
 
         $response->assertOk()
             ->assertJsonPath('success', true);
+
+        Http::assertSent(fn (ClientRequest $request): bool =>
+            str_contains(
+                $request->url(),
+                '/admin/api/2026-10/graphql.json'
+            )
+        );
 
         $updatedShop = $shop->fresh();
         $this->assertSame('current-token', decrypt($updatedShop->shopify_access_token));

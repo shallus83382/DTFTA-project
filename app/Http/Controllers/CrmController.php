@@ -28,6 +28,7 @@ use App\Models\ProductVariant;
 use App\Models\CustomProduct;
 use App\Models\Artwork;
 use App\Services\BillingService;
+use App\Services\ShopifyService;
 use App\Services\SquareWalletService;
 use Square\Exceptions\SquareException;
 use Illuminate\Support\Facades\DB;
@@ -2875,7 +2876,11 @@ class CrmController extends Controller
     /**
      * API: Update status for job or order
      */
-    public function updateStatus(Request $request)
+    public function updateStatus(
+        Request $request,
+        BillingService $billingService,
+        ShopifyService $shopifyService
+    )
     {
         $id = $request->input('id');
         $type = $request->input('type');
@@ -2901,6 +2906,34 @@ class CrmController extends Controller
         try {
             if ($type === 'job') {
                 $job = Job::findOrFail($id);
+                $order = $job->order;
+                $fulfillmentCreatedWithoutTracking = false;
+
+                if (
+                    $status === 'shipped'
+                    && $order
+                    && !empty($order->shopify_order_id)
+                    && !$order->hasShopifyFulfillment()
+                ) {
+                    $fulfillmentResult = $this->createShopifyFulfillmentForOrder(
+                        $order,
+                        $job,
+                        $billingService,
+                        $shopifyService
+                    );
+
+                    if (!($fulfillmentResult['success'] ?? false)) {
+                        return response()->json([
+                            'success' => false,
+                            'code' => 'SHOPIFY_FULFILLMENT_CREATE_FAILED',
+                            'message' => $fulfillmentResult['message'] ?? 'Shopify fulfillment could not be created.',
+                            'errors' => $fulfillmentResult['errors'] ?? [],
+                        ], $fulfillmentResult['status'] ?? 422);
+                    }
+
+                    $fulfillmentCreatedWithoutTracking = true;
+                }
+
                 DB::transaction(function () use ($job, $status) {
                     $job->update(['status' => $status]);
 
@@ -2921,14 +2954,43 @@ class CrmController extends Controller
     
                 return response()->json([
                     'success' => true,
-                    'message' => 'Job status updated successfully',
+                    'message' => $fulfillmentCreatedWithoutTracking
+                        ? 'Shopify fulfillment created without tracking. Add tracking from the Shipping page.'
+                        : 'Job status updated successfully',
                     'status' => $status,
                     'job_id' => $job->id,
+                    'fulfillment_created_without_tracking' => $fulfillmentCreatedWithoutTracking,
                 ]);
             }
     
             if ($type === 'order') {
                 $order = Order::findOrFail($id);
+                $fulfillmentCreatedWithoutTracking = false;
+
+                if (
+                    $status === 'shipped'
+                    && !empty($order->shopify_order_id)
+                    && !$order->hasShopifyFulfillment()
+                ) {
+                    $fulfillmentResult = $this->createShopifyFulfillmentForOrder(
+                        $order,
+                        $order->jobs()->first(),
+                        $billingService,
+                        $shopifyService
+                    );
+
+                    if (!($fulfillmentResult['success'] ?? false)) {
+                        return response()->json([
+                            'success' => false,
+                            'code' => 'SHOPIFY_FULFILLMENT_CREATE_FAILED',
+                            'message' => $fulfillmentResult['message'] ?? 'Shopify fulfillment could not be created.',
+                            'errors' => $fulfillmentResult['errors'] ?? [],
+                        ], $fulfillmentResult['status'] ?? 422);
+                    }
+
+                    $fulfillmentCreatedWithoutTracking = true;
+                }
+
                 $order->update([
                     'status' => $status,
                     'fulfillment_status' => $status,
@@ -2943,9 +3005,12 @@ class CrmController extends Controller
     
                 return response()->json([
                     'success' => true,
-                    'message' => 'Order status updated successfully',
+                    'message' => $fulfillmentCreatedWithoutTracking
+                        ? 'Shopify fulfillment created without tracking. Add tracking from the Shipping page.'
+                        : 'Order status updated successfully',
                     'status' => $status,
                     'order_id' => $order->id,
+                    'fulfillment_created_without_tracking' => $fulfillmentCreatedWithoutTracking,
                 ]);
             }
     
@@ -2959,6 +3024,132 @@ class CrmController extends Controller
                 'message' => $e->getMessage(),
             ], 400);
         }
+    }
+
+    private function createShopifyFulfillmentForOrder(
+        Order $order,
+        ?Job $job,
+        BillingService $billingService,
+        ShopifyService $shopifyService
+    ): array {
+        $job = $job ?: $order->jobs()->first();
+        if (!$job) {
+            return [
+                'success' => false,
+                'status' => 422,
+                'message' => 'A CRM job is required before creating a shipment.',
+                'errors' => [],
+            ];
+        }
+
+        $shop = Shop::find($order->shop_id);
+        if (!$shop) {
+            return [
+                'success' => false,
+                'status' => 404,
+                'message' => 'Shop not found for this order.',
+                'errors' => [],
+            ];
+        }
+
+        $fulfillableItemsResult = $shopifyService->getFulfillableLineItemsForOrder(
+            (int) $shop->id,
+            $order->shopify_order_id
+        );
+        if (!($fulfillableItemsResult['success'] ?? false)) {
+            return [
+                'success' => false,
+                'status' => $fulfillableItemsResult['status'] ?? 502,
+                'message' => $fulfillableItemsResult['message'] ?? 'Unable to retrieve fulfillable items from Shopify.',
+                'errors' => $fulfillableItemsResult['errors'] ?? [],
+            ];
+        }
+
+        $billingResult = $billingService->ensurePreFulfillmentPaid($shop, $order);
+        if (!($billingResult['success'] ?? false)) {
+            return [
+                'success' => false,
+                'status' => $billingResult['status'] ?? 402,
+                'message' => $billingResult['message'] ?? 'Pre-fulfillment billing is not paid.',
+                'errors' => $billingResult['errors'] ?? [],
+            ];
+        }
+
+        $shipment = Shipment::query()
+            ->where('order_id', $order->id)
+            ->where('shop_id', $shop->id)
+            ->whereNull('shipment_id')
+            ->where('status', 'exception')
+            ->latest('id')
+            ->first() ?: new Shipment();
+
+        $shipment->fill([
+            'job_id' => $job->id,
+            'order_id' => $order->id,
+            'shop_id' => $shop->id,
+            'carrier' => 'manual',
+            'tracking_number' => '',
+            'status' => 'processing',
+            'shipped_at' => now(),
+            'payload' => [
+                'source' => 'crm_status_update',
+                'billing' => $billingResult,
+                'line_items_by_fulfillment_order' => $fulfillableItemsResult['data'],
+            ],
+        ]);
+        $shipment->save();
+
+        $fulfillmentResult = $shopifyService->createFulfillment(
+            (int) $shop->id,
+            $order->shopify_order_id,
+            [
+                'line_items_by_fulfillment_order' => $fulfillableItemsResult['data'],
+                'tracking_info' => [],
+                'notify_customer' => false,
+            ]
+        );
+
+        $fulfillmentGid = (string) data_get($fulfillmentResult, 'data.id', '');
+        if (!($fulfillmentResult['success'] ?? false) || $fulfillmentGid === '') {
+            $message = $fulfillmentResult['message']
+                ?? 'Shopify did not return a fulfillment ID.';
+            $shipment->update([
+                'status' => 'exception',
+                'payload' => array_merge((array) $shipment->payload, [
+                    'shopify_fulfillment_error' => $fulfillmentResult,
+                ]),
+            ]);
+
+            return [
+                'success' => false,
+                'status' => $fulfillmentResult['status'] ?? 502,
+                'message' => $message,
+                'errors' => $fulfillmentResult['errors'] ?? [],
+            ];
+        }
+
+        $shipment->update([
+            'shipment_id' => Str::afterLast($fulfillmentGid, '/'),
+            'status' => 'created',
+            'created_at_shopify' => now(),
+            'updated_at_shopify' => now(),
+            'payload' => array_merge((array) $shipment->payload, [
+                'shopify_fulfillment' => $fulfillmentResult['data'],
+            ]),
+        ]);
+
+        AdminActivityLog::logActivity(
+            auth()->id(),
+            'Shopify fulfillment created from shipped status',
+            'Shipment',
+            $shipment->id,
+            ['order_id' => $order->id]
+        );
+
+        return [
+            'success' => true,
+            'shipment' => $shipment,
+        ];
     }
 
     /**

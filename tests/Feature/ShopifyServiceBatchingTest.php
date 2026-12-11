@@ -449,4 +449,52 @@ class ShopifyServiceBatchingTest extends TestCase
         $this->assertSame(400, $result['status']);
         $this->assertStringContainsString('The fulfillment services request was rejected.', $result['message']);
     }
+
+    public function test_fulfillable_items_include_only_open_items_with_remaining_quantity(): void
+    {
+        config(['services.shopify.api_version' => '2026-10']);
+
+        Http::fake([
+            'https://batching-test.myshopify.com/admin/api/*' => Http::response([
+                'fulfillment_orders' => [
+                    [
+                        'id' => 301,
+                        'status' => 'open',
+                        'supported_actions' => ['create_fulfillment'],
+                        'line_items' => [
+                            ['id' => 401, 'fulfillable_quantity' => 2],
+                            ['id' => 402, 'fulfillable_quantity' => 0],
+                        ],
+                    ],
+                    [
+                        'id' => 302,
+                        'status' => 'closed',
+                        'supported_actions' => ['create_fulfillment'],
+                        'line_items' => [
+                            ['id' => 403, 'fulfillable_quantity' => 1],
+                        ],
+                    ],
+                ],
+            ], 200),
+        ]);
+
+        $result = (new ShopifyService())->getFulfillableLineItemsForOrder(1, '123456789');
+
+        $this->assertTrue($result['success']);
+        $this->assertSame([
+            [
+                'fulfillment_order_id' => 301,
+                'fulfillment_order_line_items' => [
+                    ['id' => 401, 'quantity' => 2],
+                ],
+            ],
+        ], $result['data']);
+        Http::assertSent(fn (ClientRequest $request): bool =>
+            $request->method() === 'GET'
+            && str_contains(
+                $request->url(),
+                '/admin/api/2026-10/orders/123456789/fulfillment_orders.json'
+            )
+        );
+    }
 }

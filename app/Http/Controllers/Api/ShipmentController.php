@@ -92,6 +92,42 @@ class ShipmentController extends Controller
                 && !empty($existingShipment->shipment_id)
                 && strtolower((string) $existingShipment->status) !== 'exception'
             ) {
+                try {
+                    $trackingResult = $this->shopifyService->updateFulfillmentTracking(
+                        (int) $existingShipment->shop_id,
+                        (string) $existingShipment->shipment_id,
+                        [
+                            'tracking_number' => $payload['tracking_number'],
+                            'tracking_company' => $payload['tracking_company'] ?: $payload['carrier'],
+                            'tracking_url' => $payload['tracking_url'],
+                            'notify_customer' => true,
+                        ]
+                    );
+                } catch (\Throwable $trackingSyncError) {
+                    Log::error('Tracking sync failed for existing generated shipment', [
+                        'shipment_id' => $existingShipment->id,
+                        'error' => $trackingSyncError->getMessage(),
+                    ]);
+
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Shopify tracking update failed: ' . $trackingSyncError->getMessage(),
+                    ], 502);
+                }
+
+                if (!($trackingResult['success'] ?? false)) {
+                    Log::error('Shopify rejected tracking update for existing shipment', [
+                        'shipment_id' => $existingShipment->id,
+                        'message' => $trackingResult['message'] ?? 'Unknown Shopify error',
+                    ]);
+
+                    return response()->json([
+                        'success' => false,
+                        'message' => $trackingResult['message'] ?? 'Shopify rejected the tracking update.',
+                        'errors' => $trackingResult['errors'] ?? [],
+                    ], $trackingResult['status'] ?? 502);
+                }
+
                 $existingShipment->update([
                     'fulfillment_service_id' => $payload['fulfillment_service_id'] ?? $existingShipment->fulfillment_service_id,
                     'carrier' => $payload['carrier'] ?? $existingShipment->carrier,
@@ -101,21 +137,6 @@ class ShipmentController extends Controller
                     'line_items' => $payload['line_items'] ?? $existingShipment->line_items,
                     'updated_at_shopify' => now(),
                 ]);
-
-                try {
-                    $this->shopifyService->updateFulfillmentTracking(
-                        (int) $existingShipment->shop_id,
-                        (string) $existingShipment->shipment_id,
-                        [
-                            'tracking_number' => $existingShipment->tracking_number,
-                            'tracking_company' => $existingShipment->tracking_company ?: $existingShipment->carrier,
-                            'tracking_url' => $existingShipment->tracking_url,
-                            'notify_customer' => true,
-                        ]
-                    );
-                } catch (\Throwable $trackingSyncError) {
-                    Log::warning('Tracking sync failed for existing generated shipment: ' . $trackingSyncError->getMessage());
-                }
 
                 AdminActivityLog::logActivity(
                     auth()->id(),
@@ -137,6 +158,39 @@ class ShipmentController extends Controller
                     'data' => $existingShipment->fresh(),
                 ], 200);
             }
+
+            if (empty($order->shopify_order_id)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'This order is not linked to a Shopify order.',
+                ], 422);
+            }
+
+            $fulfillableItemsResult = $this->shopifyService->getFulfillableLineItemsForOrder(
+                (int) $order->shop_id,
+                $order->shopify_order_id
+            );
+
+            if (!($fulfillableItemsResult['success'] ?? false)) {
+                Log::error('Unable to fetch Shopify fulfillment orders for shipment creation', [
+                    'shop_id' => $order->shop_id,
+                    'order_id' => $order->id,
+                    'shopify_order_id' => $order->shopify_order_id,
+                    'message' => $fulfillableItemsResult['message'] ?? 'Unknown Shopify error',
+                ]);
+
+                $message = $fulfillableItemsResult['message'] ?? 'Unknown Shopify error';
+                if (($fulfillableItemsResult['status'] ?? 502) !== 422) {
+                    $message = 'Unable to retrieve fulfillable items from Shopify: ' . $message;
+                }
+
+                return response()->json([
+                    'success' => false,
+                    'message' => $message,
+                ], $fulfillableItemsResult['status'] ?? 502);
+            }
+
+            $lineItemsByFulfillmentOrder = $fulfillableItemsResult['data'];
 
             $billingResult = $this->billingService->ensurePreFulfillmentPaid($shop, $order);
             if (!($billingResult['success'] ?? false)) {
@@ -165,27 +219,11 @@ class ShipmentController extends Controller
             ]));
             $shipment->save();
 
-            $data = $jobId->payload ; // or json_decode($json, true);
-
             $response = $this->shopifyService->createFulfillment(
                 $order->shop_id,
                 $order->shopify_order_id,
                 [
-                    'line_items_by_fulfillment_order' => [
-                        [
-                            'fulfillment_order_id' => $data['fulfillment_order']['legacy_id'],
-                            'fulfillment_order_line_items' => collect($data['fulfillment_order']['line_items'] ?? [])
-                                ->map(function ($item) {
-                                    return [
-                                        'id' => $item['id'] ?? null,
-                                        'quantity' => $item['remaining_quantity'] ?? $item['total_quantity'] ?? 1,
-                                    ];
-                                })
-                                ->filter(fn ($item) => !empty($item['id']))
-                                ->values()
-                                ->all(),
-                        ]
-                    ],
+                    'line_items_by_fulfillment_order' => $lineItemsByFulfillmentOrder,
                     'tracking_info' => [
                         'number' => $validated['tracking_number'] ?? null,
                         'company' => $validated['tracking_company'] ?? null,
@@ -369,13 +407,10 @@ class ShipmentController extends Controller
             $validated['tracking_company'] = $validated['carrier'];
         }
 
-        $validated['updated_at_shopify'] = now();
-        $shipment->update($validated);
-
-        try {
-            $shouldSyncTracking = isset($validated['tracking_number']) || isset($validated['tracking_company']) || isset($validated['tracking_url']) || isset($validated['carrier']);
-            if ($shouldSyncTracking && !empty($shipment->shipment_id)) {
-                $this->shopifyService->updateFulfillmentTracking(
+        $shouldSyncTracking = isset($validated['tracking_number']) || isset($validated['tracking_company']) || isset($validated['tracking_url']) || isset($validated['carrier']);
+        if ($shouldSyncTracking && !empty($shipment->shipment_id)) {
+            try {
+                $trackingResult = $this->shopifyService->updateFulfillmentTracking(
                     (int) $shipment->shop_id,
                     $shipment->shipment_id,
                     [
@@ -385,10 +420,34 @@ class ShipmentController extends Controller
                         'notify_customer' => true,
                     ]
                 );
+            } catch (\Throwable $e) {
+                Log::error('Shopify tracking update sync failed', [
+                    'shipment_id' => $shipment->id,
+                    'error' => $e->getMessage(),
+                ]);
+
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Shopify tracking update failed: ' . $e->getMessage(),
+                ], 502);
             }
-        } catch (\Throwable $e) {
-            Log::error('Shopify tracking update sync failed: ' . $e->getMessage());
+
+            if (!($trackingResult['success'] ?? false)) {
+                Log::error('Shopify rejected tracking update', [
+                    'shipment_id' => $shipment->id,
+                    'message' => $trackingResult['message'] ?? 'Unknown Shopify error',
+                ]);
+
+                return response()->json([
+                    'success' => false,
+                    'message' => $trackingResult['message'] ?? 'Shopify rejected the tracking update.',
+                    'errors' => $trackingResult['errors'] ?? [],
+                ], $trackingResult['status'] ?? 502);
+            }
         }
+
+        $validated['updated_at_shopify'] = now();
+        $shipment->update($validated);
 
         AdminActivityLog::logActivity(
             auth()->id(),

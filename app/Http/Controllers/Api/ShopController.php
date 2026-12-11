@@ -68,7 +68,7 @@ class ShopController extends Controller
         }
 
         try {
-            $version = (string) config('services.shopify.api_version', '2025-10');
+            $version = (string) config('services.shopify.api_version', '2026-10');
             $shopifyResponse = Http::withHeaders([
                 'X-Shopify-Access-Token' => $validated['shopify_access_token'],
             ])
@@ -171,7 +171,7 @@ class ShopController extends Controller
 
                 'shopify_scopes' => $validated['shopify_scopes'] ?? '',
 
-                'shopify_api_version' => config('services.shopify.api_version', '2025-10'),
+                'shopify_api_version' => config('services.shopify.api_version', '2026-10'),
                 'shopify_webhook_api_version' => config('services.shopify.webhook_api_version', '2026-04'),
 
                 'fulfillment_service_id' => $validated['fulfillment_service_id'] ?? null,

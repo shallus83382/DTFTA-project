@@ -52,6 +52,15 @@ class Order extends Model
         return $this->hasMany(Shipment::class);
     }
 
+    public function hasShopifyFulfillment(): bool
+    {
+        return $this->shipments()
+            ->whereNotNull('shipment_id')
+            ->where('shipment_id', '!=', '')
+            ->whereNotIn('status', ['cancelled', 'exception'])
+            ->exists();
+    }
+
     public function jobs()
     {
         return $this->hasMany(Job::class);

@@ -487,6 +487,79 @@ class ShopifyService
         ];
     }
 
+    public function getFulfillableLineItemsForOrder(int $shopId, $shopifyOrderId): array
+    {
+        $result = $this->getFulfillmentOrdersForOrder($shopId, $shopifyOrderId);
+        if (!($result['success'] ?? false)) {
+            return $result;
+        }
+
+        $lineItemsByFulfillmentOrder = collect($result['data'] ?? [])
+            ->filter(function ($fulfillmentOrder) {
+                $status = strtolower((string) ($fulfillmentOrder['status'] ?? ''));
+                $supportedActions = $fulfillmentOrder['supported_actions'] ?? [];
+                $supportedActions = is_array($supportedActions)
+                    ? array_map('strtolower', $supportedActions)
+                    : [];
+
+                return in_array($status, ['open', 'in_progress'], true)
+                    && (
+                        empty($supportedActions)
+                        || in_array('create_fulfillment', $supportedActions, true)
+                    );
+            })
+            ->map(function ($fulfillmentOrder) {
+                $lineItems = collect(
+                    $fulfillmentOrder['line_items']
+                        ?? $fulfillmentOrder['fulfillment_order_line_items']
+                        ?? []
+                )
+                    ->map(function ($item) {
+                        return [
+                            'id' => $item['id'] ?? null,
+                            'quantity' => (int) (
+                                $item['fulfillable_quantity']
+                                    ?? $item['remaining_quantity']
+                                    ?? $item['quantity']
+                                    ?? 0
+                            ),
+                        ];
+                    })
+                    ->filter(fn ($item) => !empty($item['id']) && $item['quantity'] > 0)
+                    ->values()
+                    ->all();
+
+                return [
+                    'fulfillment_order_id' => $fulfillmentOrder['id']
+                        ?? $fulfillmentOrder['legacy_id']
+                        ?? null,
+                    'fulfillment_order_line_items' => $lineItems,
+                ];
+            })
+            ->filter(fn ($fulfillmentOrder) => !empty($fulfillmentOrder['fulfillment_order_id'])
+                && !empty($fulfillmentOrder['fulfillment_order_line_items']))
+            ->values()
+            ->all();
+
+        if (empty($lineItemsByFulfillmentOrder)) {
+            return [
+                'success' => false,
+                'status' => 422,
+                'message' => 'Shopify has no open fulfillment items remaining for this order.',
+                'data' => [],
+                'errors' => [],
+            ];
+        }
+
+        return [
+            'success' => true,
+            'status' => $result['status'] ?? 200,
+            'message' => 'Fulfillable items retrieved successfully.',
+            'data' => $lineItemsByFulfillmentOrder,
+            'errors' => [],
+        ];
+    }
+
     /**
      * getAssignedFulfillmentOrders - Retrieve fulfillment orders that are currently assigned to the app's fulfillment service. This is used to identify which fulfillment orders the app is responsible for fulfilling.
      */
@@ -985,6 +1058,7 @@ class ShopifyService
      */
     public function getFulfillmentServices($shopId): array
     {
+        //  permitsSkuSharing
         try {
                     $query = <<<'GQL'
             query GetFulfillmentServices($first: Int!) {
@@ -1000,7 +1074,6 @@ class ShopifyService
                     inventoryManagement
                     trackingSupport
                     productBased
-                    permitsSkuSharing
                     requiresShippingMethod
                     callbackUrl
                     location {

@@ -1046,9 +1046,12 @@
                 if (data.success) {
                     updateSingleKanbanCard(jobId, newStatus);
                     updateTableJobStatus(jobId, newStatus);
+                    if (data.fulfillment_created_without_tracking && window.crmAlert) {
+                        window.crmAlert(data.message, 'success');
+                    }
                     console.log('Job status updated successfully');
                 } else {
-                    window.crmAlert('Error updating status', 'error');
+                    window.crmAlert('Error updating status: ' + (data.message || 'Unknown error'), 'error');
                     cardElement.style.opacity = '1';
                 }
 
