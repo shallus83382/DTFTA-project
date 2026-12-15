@@ -183,7 +183,32 @@ class ShopifyServiceProvisioningTest extends TestCase
                         'node' => [
                             'id' => 'gid://shopify/DeliveryProfile/456',
                             'name' => 'DTFTA Shipping',
-                            'profileLocationGroups' => [],
+                            'profileLocationGroups' => [[
+                                'locationGroup' => [
+                                    'id' => 'gid://shopify/LocationGroup/789',
+                                    'locations' => [
+                                        'nodes' => [[
+                                            'id' => 'gid://shopify/Location/789',
+                                        ]],
+                                    ],
+                                ],
+                                'locationGroupZones' => [
+                                    'nodes' => [[
+                                        'zone' => [
+                                            'id' => 'gid://shopify/DeliveryZone/987',
+                                            'name' => 'United States',
+                                            'countries' => [[
+                                                'code' => ['countryCode' => 'US'],
+                                            ]],
+                                        ],
+                                        'methodDefinitions' => [
+                                            'nodes' => [[
+                                                'id' => 'gid://shopify/DeliveryMethodDefinition/222',
+                                            ]],
+                                        ],
+                                    ]],
+                                ],
+                            ]],
                         ],
                     ],
                 ], 200);
@@ -229,6 +254,10 @@ class ShopifyServiceProvisioningTest extends TestCase
         );
         Http::assertSent(fn (ClientRequest $request): bool =>
             str_contains(data_get($request->data(), 'query', ''), 'SyncDeliveryProfileFlat')
+            && data_get(
+                $request->data(),
+                'variables.profile.methodDefinitionsToDelete.0'
+            ) === 'gid://shopify/DeliveryMethodDefinition/222'
         );
         Http::assertNotSent(fn (ClientRequest $request): bool =>
             str_contains(data_get($request->data(), 'query', ''), 'CreateDeliveryProfile')
@@ -580,7 +609,7 @@ class ShopifyServiceProvisioningTest extends TestCase
             && data_get($request->data(), 'variables.id') === 'gid://shopify/DeliveryProfile/456'
             && data_get(
                 $request->data(),
-                'variables.profile.locationGroupsToUpdate.0.zonesToUpdate.0.methodDefinitionsToDelete.0'
+                'variables.profile.methodDefinitionsToDelete.0'
             ) === 'gid://shopify/DeliveryMethodDefinition/222'
         );
         Http::assertSent(fn (ClientRequest $request): bool =>

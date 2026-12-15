@@ -1599,6 +1599,7 @@ class ShopifyService
         }
 
         $groupUpdates = [];
+        $methodIdsToDelete = [];
         foreach ($profile['profileLocationGroups'] ?? [] as $profileLocationGroup) {
             $locationGroup = $profileLocationGroup['locationGroup'] ?? [];
             $groupId = $locationGroup['id'] ?? null;
@@ -1674,8 +1675,8 @@ class ShopifyService
                 $groupUpdates[$groupId]['zonesToUpdate'][] = [
                     'id' => $zone['id'],
                     'name' => $zone['name'] ?? 'United States',
-                    'methodDefinitionsToDelete' => $methodIds,
                 ];
+                $methodIdsToDelete = array_merge($methodIdsToDelete, $methodIds);
             }
         }
 
@@ -1722,6 +1723,7 @@ class ShopifyService
             'id' => $profileGid,
             'profile' => [
                 'name' => 'DTFTA Shipping',
+                'methodDefinitionsToDelete' => array_values(array_unique($methodIdsToDelete)),
                 'locationGroupsToUpdate' => array_values($groupUpdates),
             ],
         ]);
@@ -3006,7 +3008,7 @@ class ShopifyService
                         ->all();
     
                     if (!empty($existingMethodIds)) {
-                        $zoneUpdate['methodDefinitionsToDelete'] = $existingMethodIds;
+                        $profileInput['methodDefinitionsToDelete'] = $existingMethodIds;
                     }
     
                     $zoneUpdate['methodDefinitionsToCreate'] = $this->getFallbackWeightRateSlabs($currencyCode);
