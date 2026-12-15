@@ -124,13 +124,14 @@ class ShopifyServiceProvisioningTest extends TestCase
         );
     }
 
-    public function test_legacy_provisioning_recovers_existing_app_profile_before_syncing_it(): void
+    public function test_legacy_provisioning_replaces_saved_merchant_profile_before_syncing_app_profile(): void
     {
         $shop = Shop::create([
             'shop_domain' => 'legacy-profile-recovery.myshopify.com',
             'shopify_access_token' => encrypt('test-token'),
             'fulfillment_service_id' => 'gid://shopify/FulfillmentService/123',
             'location_id' => 'gid://shopify/Location/789',
+            'shipping_profile_id' => 'gid://shopify/DeliveryProfile/merchant-123',
         ]);
 
         Http::fake(function (ClientRequest $request) {
@@ -141,6 +142,20 @@ class ShopifyServiceProvisioningTest extends TestCase
                     'data' => [
                         'shop' => [
                             'features' => ['marketDrivenShipping' => false],
+                        ],
+                    ],
+                ], 200);
+            }
+
+            if (str_contains($query, 'GetSavedDeliveryProfileOwnership')) {
+                return Http::response([
+                    'data' => [
+                        'deliveryProfile' => [
+                            'id' => 'gid://shopify/DeliveryProfile/merchant-123',
+                        ],
+                        'deliveryProfiles' => [
+                            'nodes' => [['id' => 'gid://shopify/DeliveryProfile/merchant-123']],
+                            'pageInfo' => ['hasNextPage' => false],
                         ],
                     ],
                 ], 200);
@@ -254,10 +269,15 @@ class ShopifyServiceProvisioningTest extends TestCase
         );
         Http::assertSent(fn (ClientRequest $request): bool =>
             str_contains(data_get($request->data(), 'query', ''), 'SyncDeliveryProfileFlat')
+            && data_get($request->data(), 'variables.id') === 'gid://shopify/DeliveryProfile/456'
             && data_get(
                 $request->data(),
                 'variables.profile.methodDefinitionsToDelete.0'
             ) === 'gid://shopify/DeliveryMethodDefinition/222'
+        );
+        Http::assertNotSent(fn (ClientRequest $request): bool =>
+            str_contains(data_get($request->data(), 'query', ''), 'SyncDeliveryProfileFlat')
+            && data_get($request->data(), 'variables.id') === 'gid://shopify/DeliveryProfile/merchant-123'
         );
         Http::assertNotSent(fn (ClientRequest $request): bool =>
             str_contains(data_get($request->data(), 'query', ''), 'CreateDeliveryProfile')
@@ -539,6 +559,141 @@ class ShopifyServiceProvisioningTest extends TestCase
         Http::assertNotSent(fn (ClientRequest $request): bool =>
             str_contains(data_get($request->data(), 'query', ''), 'GetActiveMarketsForDtftaShipping')
             || str_contains(data_get($request->data(), 'query', ''), 'marketUpdate')
+        );
+    }
+
+    public function test_legacy_variant_assignment_replaces_merchant_owned_profile_before_update(): void
+    {
+        $shop = Shop::create([
+            'shop_domain' => 'legacy-variant-assignment.myshopify.com',
+            'shopify_access_token' => encrypt('test-token'),
+            'fulfillment_service_id' => 'gid://shopify/FulfillmentService/123',
+            'location_id' => 'gid://shopify/Location/789',
+            'shipping_profile_id' => 'gid://shopify/DeliveryProfile/merchant-123',
+        ]);
+
+        Http::fake(function (ClientRequest $request) {
+            $query = data_get($request->data(), 'query', '');
+
+            if (str_contains($query, 'GetMarketDrivenShippingStatus')) {
+                return Http::response([
+                    'data' => [
+                        'shop' => [
+                            'features' => ['marketDrivenShipping' => false],
+                        ],
+                    ],
+                ], 200);
+            }
+
+            if (str_contains($query, 'GetSavedDeliveryProfileOwnership')) {
+                return Http::response([
+                    'data' => [
+                        'deliveryProfile' => [
+                            'id' => 'gid://shopify/DeliveryProfile/merchant-123',
+                        ],
+                        'deliveryProfiles' => [
+                            'nodes' => [['id' => 'gid://shopify/DeliveryProfile/merchant-123']],
+                            'pageInfo' => ['hasNextPage' => false],
+                        ],
+                    ],
+                ], 200);
+            }
+
+            if (str_contains($query, 'FindAppOwnedDtftaDeliveryProfile')) {
+                return Http::response([
+                    'data' => [
+                        'allProfiles' => [
+                            'nodes' => [],
+                            'pageInfo' => ['hasNextPage' => false],
+                        ],
+                        'merchantProfiles' => [
+                            'nodes' => [],
+                            'pageInfo' => ['hasNextPage' => false],
+                        ],
+                    ],
+                ], 200);
+            }
+
+            if (str_contains($query, 'CreateDeliveryProfile')) {
+                return Http::response([
+                    'data' => [
+                        'deliveryProfileCreate' => [
+                            'profile' => [
+                                'id' => 'gid://shopify/DeliveryProfile/app-456',
+                                'profileLocationGroups' => [[
+                                    'locationGroup' => [
+                                        'id' => 'gid://shopify/LocationGroup/789',
+                                    ],
+                                ]],
+                            ],
+                            'userErrors' => [],
+                        ],
+                    ],
+                ], 200);
+            }
+
+            if (str_contains($query, 'AssignVariantsToDeliveryProfile')) {
+                return Http::response([
+                    'data' => [
+                        'deliveryProfileUpdate' => [
+                            'profile' => ['id' => 'gid://shopify/DeliveryProfile/app-456'],
+                            'userErrors' => [],
+                        ],
+                    ],
+                ], 200);
+            }
+
+            return Http::response([], 200);
+        });
+
+        $result = (new ShopifyService())->assignVariantsToDeliveryProfile(
+            (int) $shop->id,
+            (string) $shop->shipping_profile_id,
+            ['gid://shopify/ProductVariant/456']
+        );
+
+        $this->assertTrue($result['success']);
+        $this->assertSame(
+            'gid://shopify/DeliveryProfile/app-456',
+            $shop->fresh()->shipping_profile_id
+        );
+        Http::assertSent(fn (ClientRequest $request): bool =>
+            str_contains(data_get($request->data(), 'query', ''), 'AssignVariantsToDeliveryProfile')
+            && data_get($request->data(), 'variables.id') === 'gid://shopify/DeliveryProfile/app-456'
+        );
+        Http::assertNotSent(fn (ClientRequest $request): bool =>
+            str_contains(data_get($request->data(), 'query', ''), 'AssignVariantsToDeliveryProfile')
+            && data_get($request->data(), 'variables.id') === 'gid://shopify/DeliveryProfile/merchant-123'
+        );
+    }
+
+    public function test_delivery_profile_removal_refuses_merchant_owned_profile(): void
+    {
+        $shop = Shop::create([
+            'shop_domain' => 'profile-removal-ownership.myshopify.com',
+            'shopify_access_token' => encrypt('test-token'),
+        ]);
+
+        Http::fake(fn () => Http::response([
+            'data' => [
+                'deliveryProfile' => ['id' => 'gid://shopify/DeliveryProfile/merchant-123'],
+                'deliveryProfiles' => [
+                    'nodes' => [['id' => 'gid://shopify/DeliveryProfile/merchant-123']],
+                    'pageInfo' => ['hasNextPage' => false],
+                ],
+            ],
+        ], 200));
+
+        $result = (new ShopifyService())->removeDeliveryProfile(
+            (int) $shop->id,
+            'gid://shopify/DeliveryProfile/merchant-123'
+        );
+
+        $this->assertFalse($result['success']);
+        $this->assertSame(403, $result['status']);
+        Http::assertSentCount(1);
+        Http::assertNotSent(fn (ClientRequest $request): bool =>
+            str_contains(data_get($request->data(), 'query', ''), 'RemoveDeliveryProfile')
         );
     }
 

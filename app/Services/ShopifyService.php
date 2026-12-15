@@ -3128,6 +3128,26 @@ class ShopifyService
 
     public function removeDeliveryProfile(int $shopId, string $profileId): array
     {
+            $ownershipResult = $this->getSavedDeliveryProfileOwnership($shopId, $profileId);
+            if (!($ownershipResult['success'] ?? false)) {
+                return [
+                    'success' => false,
+                    'status' => 502,
+                    'message' => $ownershipResult['message']
+                        ?? 'Unable to verify delivery-profile ownership before removal.',
+                    'data' => $ownershipResult,
+                ];
+            }
+
+            if (($ownershipResult['ownership'] ?? null) !== 'app') {
+                return [
+                    'success' => false,
+                    'status' => 403,
+                    'message' => 'Refusing to remove a delivery profile that is not owned by DTFTA.',
+                    'data' => ['ownership' => $ownershipResult['ownership'] ?? 'unknown'],
+                ];
+            }
+
                 $mutation = <<<'GQL'
         mutation RemoveDeliveryProfile($id: ID!) {
         deliveryProfileRemove(id: $id) {
@@ -4011,6 +4031,33 @@ class ShopifyService
 
             $shippingMode = 'market';
         } elseif (!empty($shop->location_id)) {
+            if (!empty($shop->shipping_profile_id)) {
+                $ownershipResult = $this->getSavedDeliveryProfileOwnership(
+                    (int) $shop->id,
+                    (string) $shop->shipping_profile_id
+                );
+
+                if (!($ownershipResult['success'] ?? false)) {
+                    return [
+                        'success' => false,
+                        'message' => $ownershipResult['message']
+                            ?? 'Unable to verify the saved Shopify delivery profile.',
+                        'data' => ['profile_ownership' => $ownershipResult],
+                    ];
+                }
+
+                if (($ownershipResult['ownership'] ?? null) !== 'app') {
+                    Log::warning('Discarding non-app-owned saved delivery profile before legacy sync', [
+                        'shop_id' => $shopId,
+                        'shipping_profile_id' => $shop->shipping_profile_id,
+                        'ownership' => $ownershipResult['ownership'] ?? 'unknown',
+                    ]);
+                    $shop->shipping_profile_id = null;
+                    $shop->delivery_location_group_id = null;
+                    $shop->save();
+                }
+            }
+
             if (empty($shop->shipping_profile_id)) {
                 $profileSearchResult = $this->findAppOwnedDtftaDeliveryProfile((int) $shop->id);
                 if (!($profileSearchResult['success'] ?? false)) {
@@ -5658,6 +5705,60 @@ class ShopifyService
             }
 
             $deliveryProfileId = trim($deliveryProfileId);
+            $recoverAppOwnedProfile = false;
+            if (!($marketStatusResult['enabled'] ?? false) && $deliveryProfileId !== '') {
+                $ownershipResult = $this->getSavedDeliveryProfileOwnership($shopId, $deliveryProfileId);
+                if (!($ownershipResult['success'] ?? false)) {
+                    return [
+                        'success' => false,
+                        'status' => 502,
+                        'message' => $ownershipResult['message']
+                            ?? 'Unable to verify the saved Shopify delivery profile.',
+                        'data' => null,
+                        'errors' => $ownershipResult['errors'] ?? [],
+                    ];
+                }
+
+                if (($ownershipResult['ownership'] ?? null) !== 'app') {
+                    $recoverAppOwnedProfile = true;
+                    $profileGid = str_starts_with($deliveryProfileId, 'gid://')
+                        ? $deliveryProfileId
+                        : "gid://shopify/DeliveryProfile/{$deliveryProfileId}";
+                    $savedProfileGid = str_starts_with((string) $shop->shipping_profile_id, 'gid://')
+                        ? (string) $shop->shipping_profile_id
+                        : "gid://shopify/DeliveryProfile/{$shop->shipping_profile_id}";
+
+                    if ($savedProfileGid === $profileGid) {
+                        $shop->shipping_profile_id = null;
+                        $shop->delivery_location_group_id = null;
+                        $shop->save();
+                    }
+
+                    $deliveryProfileId = '';
+                }
+            }
+
+            if ($deliveryProfileId === '' && $recoverAppOwnedProfile) {
+                $profileSearchResult = $this->findAppOwnedDtftaDeliveryProfile($shopId);
+                if (!($profileSearchResult['success'] ?? false)) {
+                    return [
+                        'success' => false,
+                        'status' => 502,
+                        'message' => $profileSearchResult['message']
+                            ?? 'Unable to find the existing DTFTA app-owned delivery profile.',
+                        'data' => null,
+                        'errors' => $profileSearchResult['errors'] ?? [],
+                    ];
+                }
+
+                $appOwnedProfile = $profileSearchResult['profile'] ?? null;
+                if (is_array($appOwnedProfile) && !empty($appOwnedProfile['id'])) {
+                    $deliveryProfileId = (string) $appOwnedProfile['id'];
+                    $shop->shipping_profile_id = $deliveryProfileId;
+                    $shop->save();
+                }
+            }
+
             if ($deliveryProfileId === '') {
                 $locationId = trim((string) $shop->location_id);
                 if ($locationId === '') {
