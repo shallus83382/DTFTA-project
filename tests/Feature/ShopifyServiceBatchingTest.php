@@ -196,7 +196,7 @@ class ShopifyServiceBatchingTest extends TestCase
         );
     }
 
-    public function test_missing_delivery_profile_id_is_recovered_by_name_and_saved(): void
+    public function test_missing_delivery_profile_id_creates_and_saves_an_app_owned_profile(): void
     {
         $shop = Shop::create([
             'shop_domain' => 'delivery-profile-recovery-test.myshopify.com',
@@ -204,18 +204,43 @@ class ShopifyServiceBatchingTest extends TestCase
         ]);
 
         Http::fake(function (ClientRequest $request) {
+            if ($request->method() === 'GET') {
+                return Http::response([
+                    'fulfillment_services' => [[
+                        'id' => 123,
+                        'name' => 'DTFTA Fulfillment Service',
+                        'location_id' => 987,
+                        'inventory_management' => false,
+                    ]],
+                ], 200);
+            }
+
             $query = $request->data()['query'] ?? '';
 
-            if (str_contains($query, 'FindDeliveryProfileByName')) {
+            if (str_contains($query, 'GetMarketDrivenShippingStatus')) {
                 return Http::response([
                     'data' => [
-                        'deliveryProfiles' => [
-                            'edges' => [[
-                                'node' => [
-                                    'id' => 'gid://shopify/DeliveryProfile/789',
-                                    'name' => 'DTFTA Shipping',
-                                ],
-                            ]],
+                        'shop' => [
+                            'features' => ['marketDrivenShipping' => false],
+                        ],
+                    ],
+                ], 200);
+            }
+
+            if (str_contains($query, 'CreateDeliveryProfile')) {
+                return Http::response([
+                    'data' => [
+                        'deliveryProfileCreate' => [
+                            'profile' => [
+                                'id' => 'gid://shopify/DeliveryProfile/789',
+                                'name' => 'DTFTA Shipping',
+                                'profileLocationGroups' => [[
+                                    'locationGroup' => [
+                                        'id' => 'gid://shopify/LocationGroup/987',
+                                    ],
+                                ]],
+                            ],
+                            'userErrors' => [],
                         ],
                     ],
                 ], 200);
@@ -244,11 +269,24 @@ class ShopifyServiceBatchingTest extends TestCase
             'gid://shopify/DeliveryProfile/789',
             $shop->fresh()->shipping_profile_id
         );
+        $this->assertSame('gid://shopify/Location/987', $shop->fresh()->location_id);
+        $this->assertSame(
+            'gid://shopify/LocationGroup/987',
+            $shop->fresh()->delivery_location_group_id
+        );
+        Http::assertSent(fn (ClientRequest $request): bool =>
+            str_contains($request->data()['query'] ?? '', 'CreateDeliveryProfile')
+            && data_get($request->data(), 'variables.profile.locationGroupsToCreate.0.locationsToAdd.0')
+                === 'gid://shopify/Location/987'
+        );
         Http::assertSent(fn (ClientRequest $request): bool =>
             str_contains($request->data()['query'] ?? '', 'deliveryProfileUpdate')
             && data_get($request->data(), 'variables.id') === 'gid://shopify/DeliveryProfile/789'
             && data_get($request->data(), 'variables.profile.variantsToAssociate.0')
                 === 'gid://shopify/ProductVariant/456'
+        );
+        Http::assertNotSent(fn (ClientRequest $request): bool =>
+            str_contains($request->data()['query'] ?? '', 'deliveryProfiles')
         );
     }
 

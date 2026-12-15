@@ -262,6 +262,8 @@ class AuthController extends Controller
             'provisioned' => (bool) ($provisioning['success'] ?? false),
             'fulfillment_provisioned' => !empty($shopRecord->fulfillment_service_id),
             'shipping_profile_provisioned' => !empty($shopRecord->shipping_profile_id),
+            'market_shipping_provisioned' => !empty(data_get($provisioning, 'data.market_shipping')),
+            'shipping_mode' => data_get($provisioning, 'data.shipping_mode'),
             'webhooks_provisioned' => (bool) (
                 data_get($provisioning, 'data.webhooks')
                 || ($webhookProvision['success'] ?? false)

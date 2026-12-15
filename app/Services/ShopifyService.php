@@ -1373,6 +1373,655 @@ class ShopifyService
         ];
     }
 
+    private function getMarketDrivenShippingStatus(int $shopId): array
+    {
+        $query = <<<'GRAPHQL'
+        query GetMarketDrivenShippingStatus {
+          shop {
+            features {
+              marketDrivenShipping
+            }
+          }
+        }
+        GRAPHQL;
+
+        $result = $this->graphqlRequest($shopId, $query);
+        if (!($result['success'] ?? false)) {
+            return [
+                'success' => false,
+                'message' => $result['message'] ?? 'Unable to detect Shopify market-driven shipping status.',
+                'errors' => $result['errors'] ?? [],
+            ];
+        }
+
+        $enabled = data_get($result, 'data.shop.features.marketDrivenShipping');
+        if (!is_bool($enabled)) {
+            return [
+                'success' => false,
+                'message' => 'Shopify did not return the market-driven shipping status.',
+            ];
+        }
+
+        return [
+            'success' => true,
+            'enabled' => $enabled,
+        ];
+    }
+
+    private function validateMarketShippingScopes(Shop $shop): array
+    {
+        $grantedScopes = preg_split(
+            '/[\s,]+/',
+            trim((string) $shop->shopify_scopes),
+            -1,
+            PREG_SPLIT_NO_EMPTY
+        ) ?: [];
+
+        if ($grantedScopes === []) {
+            return ['success' => true];
+        }
+
+        $missingScopes = array_values(array_diff(
+            ['read_markets', 'write_markets'],
+            $grantedScopes
+        ));
+
+        if (
+            !in_array('read_shipping', $grantedScopes, true)
+            && !in_array('write_shipping', $grantedScopes, true)
+        ) {
+            $missingScopes[] = 'read_shipping or write_shipping';
+        }
+
+        if ($missingScopes !== []) {
+            return [
+                'success' => false,
+                'message' => 'Market-driven shipping requires Shopify scopes: '
+                    . implode(', ', $missingScopes)
+                    . '. Reauthorize the app to grant these scopes.',
+                'missing_scopes' => $missingScopes,
+            ];
+        }
+
+        return ['success' => true];
+    }
+
+    private function findAppOwnedDtftaDeliveryProfile(int $shopId): array
+    {
+        $query = <<<'GRAPHQL'
+        query FindAppOwnedDtftaDeliveryProfile {
+          allProfiles: deliveryProfiles(first: 250) {
+            nodes {
+              id
+              name
+            }
+            pageInfo {
+              hasNextPage
+            }
+          }
+          merchantProfiles: deliveryProfiles(first: 250, merchantOwnedOnly: true) {
+            nodes {
+              id
+            }
+            pageInfo {
+              hasNextPage
+            }
+          }
+        }
+        GRAPHQL;
+
+        $result = $this->graphqlRequest($shopId, $query);
+        if (!($result['success'] ?? false)) {
+            return [
+                'success' => false,
+                'message' => $result['message'] ?? 'Unable to find the existing DTFTA app-owned delivery profile.',
+                'errors' => $result['errors'] ?? [],
+            ];
+        }
+
+        $allProfiles = data_get($result, 'data.allProfiles');
+        $merchantProfiles = data_get($result, 'data.merchantProfiles');
+        if (!is_array($allProfiles) || !is_array($merchantProfiles)) {
+            return [
+                'success' => false,
+                'message' => 'Shopify returned an incomplete delivery-profile ownership response.',
+            ];
+        }
+
+        if (
+            data_get($allProfiles, 'pageInfo.hasNextPage')
+            || data_get($merchantProfiles, 'pageInfo.hasNextPage')
+        ) {
+            return [
+                'success' => false,
+                'message' => 'Shopify returned more than 250 delivery profiles; refusing to infer profile ownership.',
+            ];
+        }
+
+        $merchantProfileIds = collect(data_get($merchantProfiles, 'nodes', []))
+            ->pluck('id')
+            ->filter()
+            ->all();
+        $matches = collect(data_get($allProfiles, 'nodes', []))
+            ->filter(fn (array $profile): bool =>
+                ($profile['name'] ?? null) === 'DTFTA Shipping'
+                && !in_array($profile['id'] ?? null, $merchantProfileIds, true)
+            )
+            ->values();
+
+        if ($matches->count() > 1) {
+            return [
+                'success' => false,
+                'message' => 'Multiple app-owned Shopify delivery profiles are named DTFTA Shipping; refusing to choose one.',
+            ];
+        }
+
+        return [
+            'success' => true,
+            'profile' => $matches->first(),
+        ];
+    }
+
+    private function getSavedDeliveryProfileOwnership(int $shopId, string $deliveryProfileId): array
+    {
+        $profileGid = str_starts_with($deliveryProfileId, 'gid://')
+            ? $deliveryProfileId
+            : "gid://shopify/DeliveryProfile/{$deliveryProfileId}";
+
+        $query = <<<'GRAPHQL'
+        query GetSavedDeliveryProfileOwnership($id: ID!) {
+          deliveryProfile(id: $id) {
+            id
+          }
+          deliveryProfiles(first: 250, merchantOwnedOnly: true) {
+            nodes {
+              id
+            }
+            pageInfo {
+              hasNextPage
+            }
+          }
+        }
+        GRAPHQL;
+
+        $result = $this->graphqlRequest($shopId, $query, ['id' => $profileGid]);
+        if (!($result['success'] ?? false)) {
+            return [
+                'success' => false,
+                'message' => $result['message'] ?? 'Unable to verify the saved Shopify delivery profile.',
+                'errors' => $result['errors'] ?? [],
+            ];
+        }
+
+        $merchantProfiles = data_get($result, 'data.deliveryProfiles', []);
+        if (data_get($merchantProfiles, 'pageInfo.hasNextPage')) {
+            return [
+                'success' => false,
+                'message' => 'Shopify returned more than 250 merchant-owned delivery profiles; refusing to infer profile ownership.',
+            ];
+        }
+
+        $isMerchantOwned = collect(data_get($merchantProfiles, 'nodes', []))
+            ->contains(fn (array $profile): bool => ($profile['id'] ?? null) === $profileGid);
+        $profileExists = !empty(data_get($result, 'data.deliveryProfile.id'));
+
+        return [
+            'success' => true,
+            'ownership' => $isMerchantOwned
+                ? 'merchant'
+                : ($profileExists ? 'app' : 'missing'),
+        ];
+    }
+
+    private function disableAppOwnedDeliveryProfileUsRates(
+        int $shopId,
+        string $deliveryProfileId,
+        string $locationId
+    ): array {
+        $profileGid = str_starts_with($deliveryProfileId, 'gid://')
+            ? $deliveryProfileId
+            : "gid://shopify/DeliveryProfile/{$deliveryProfileId}";
+        $locationGid = str_starts_with($locationId, 'gid://')
+            ? $locationId
+            : "gid://shopify/Location/{$locationId}";
+
+        $details = $this->getDeliveryProfileDetails($shopId, $profileGid);
+        if (!($details['success'] ?? false)) {
+            return $details;
+        }
+
+        $profile = $details['data'] ?? [];
+        if (($profile['name'] ?? null) !== 'DTFTA Shipping') {
+            return [
+                'success' => false,
+                'message' => 'The saved app-owned delivery profile is not named DTFTA Shipping; refusing to alter its rates.',
+            ];
+        }
+
+        $groupUpdates = [];
+        foreach ($profile['profileLocationGroups'] ?? [] as $profileLocationGroup) {
+            $locationGroup = $profileLocationGroup['locationGroup'] ?? [];
+            $groupId = $locationGroup['id'] ?? null;
+            $locations = $locationGroup['locations'] ?? [];
+            $zones = $profileLocationGroup['locationGroupZones'] ?? [];
+
+            if (data_get($locations, 'pageInfo.hasNextPage') || data_get($zones, 'pageInfo.hasNextPage')) {
+                return [
+                    'success' => false,
+                    'message' => 'Shopify returned incomplete delivery profile locations or zones; refusing to disable rates.',
+                ];
+            }
+
+            $locationIds = collect(data_get($locations, 'nodes', []))
+                ->pluck('id')
+                ->filter()
+                ->unique()
+                ->values()
+                ->all();
+
+            foreach (data_get($zones, 'nodes', []) as $zoneNode) {
+                $zone = $zoneNode['zone'] ?? [];
+                $countryCodes = collect($zone['countries'] ?? [])
+                    ->map(fn (array $country): ?string => data_get($country, 'code.countryCode'))
+                    ->filter()
+                    ->unique()
+                    ->values()
+                    ->all();
+
+                if (!in_array('US', $countryCodes, true) && ($zone['name'] ?? null) !== 'United States') {
+                    continue;
+                }
+
+                $methods = $zoneNode['methodDefinitions'] ?? [];
+                if (data_get($methods, 'pageInfo.hasNextPage')) {
+                    return [
+                        'success' => false,
+                        'message' => 'Shopify returned incomplete US delivery methods; refusing to disable rates.',
+                    ];
+                }
+
+                $methodIds = collect(data_get($methods, 'nodes', []))
+                    ->pluck('id')
+                    ->filter()
+                    ->values()
+                    ->all();
+                if ($methodIds === []) {
+                    continue;
+                }
+
+                if (count($countryCodes) !== 1 || $countryCodes[0] !== 'US') {
+                    return [
+                        'success' => false,
+                        'message' => 'The DTFTA profile has US rates in a zone that also covers other countries; refusing to remove those rates.',
+                    ];
+                }
+
+                if (
+                    empty($groupId)
+                    || empty($zone['id'])
+                    || $locationIds !== [$locationGid]
+                ) {
+                    return [
+                        'success' => false,
+                        'message' => 'The DTFTA profile US rates are not limited to the DTFTA fulfillment location; refusing to remove them.',
+                    ];
+                }
+
+                $groupUpdates[$groupId] ??= [
+                    'id' => $groupId,
+                    'zonesToUpdate' => [],
+                ];
+                $groupUpdates[$groupId]['zonesToUpdate'][] = [
+                    'id' => $zone['id'],
+                    'name' => $zone['name'] ?? 'United States',
+                    'methodDefinitionsToDelete' => $methodIds,
+                ];
+            }
+        }
+
+        if ($groupUpdates === []) {
+            return [
+                'success' => true,
+                'message' => 'The DTFTA profile has no US rates to disable.',
+                'data' => $profile,
+            ];
+        }
+
+        $usRateZoneCount = array_sum(array_map(
+            fn (array $groupUpdate): int => count($groupUpdate['zonesToUpdate']),
+            $groupUpdates
+        ));
+        if ($usRateZoneCount !== 1) {
+            return [
+                'success' => false,
+                'message' => 'The DTFTA profile has US rates in multiple zones; refusing to disable rates that cannot be safely restored as a legacy fallback.',
+            ];
+        }
+
+        $mutation = <<<'GRAPHQL'
+        mutation DisableDtftaProfileUsRates($id: ID!, $profile: DeliveryProfileInput!) {
+          deliveryProfileUpdate(id: $id, profile: $profile) {
+            profile {
+              id
+              name
+              profileLocationGroups {
+                locationGroup {
+                  id
+                }
+              }
+            }
+            userErrors {
+              field
+              message
+            }
+          }
+        }
+        GRAPHQL;
+
+        $result = $this->graphqlRequest($shopId, $mutation, [
+            'id' => $profileGid,
+            'profile' => [
+                'name' => 'DTFTA Shipping',
+                'locationGroupsToUpdate' => array_values($groupUpdates),
+            ],
+        ]);
+
+        if (!($result['success'] ?? false) || !empty($result['errors'])) {
+            return [
+                'success' => false,
+                'message' => $result['message']
+                    ?? data_get($result, 'errors.0.message')
+                    ?? 'Failed to disable DTFTA profile rates for Market shipping.',
+                'errors' => $result['errors'] ?? [],
+            ];
+        }
+
+        $payload = data_get($result, 'data.deliveryProfileUpdate');
+        if (!$payload) {
+            return [
+                'success' => false,
+                'message' => 'Shopify did not return the deliveryProfileUpdate payload.',
+                'data' => $result['data'] ?? null,
+            ];
+        }
+
+        if (!empty($payload['userErrors'])) {
+            return [
+                'success' => false,
+                'message' => $payload['userErrors'][0]['message']
+                    ?? 'Shopify rejected the DTFTA profile rate update.',
+                'errors' => $payload['userErrors'],
+                'data' => $payload,
+            ];
+        }
+
+        return [
+            'success' => true,
+            'message' => 'DTFTA profile US rates were disabled for Market shipping.',
+            'data' => $payload['profile'] ?? null,
+        ];
+    }
+
+    private function ensureMarketDrivenUsShippingOption(int $shopId, string $locationId): array
+    {
+        $query = <<<'GRAPHQL'
+        query GetActiveMarketsForDtftaShipping {
+          markets(first: 100) {
+            nodes {
+              id
+              name
+              status
+              conditions {
+                regionsCondition {
+                  regions(first: 100) {
+                    nodes {
+                      __typename
+                      ... on MarketRegionCountry {
+                        code
+                      }
+                    }
+                    pageInfo {
+                      hasNextPage
+                    }
+                  }
+                }
+              }
+              currencySettings {
+                baseCurrency {
+                  currencyCode
+                }
+              }
+              delivery {
+                shipping {
+                  optionDefinitions(first: 100) {
+                    nodes {
+                      id
+                      __typename
+                      ... on DeliveryWeightBasedOptionDefinition {
+                        name
+                      }
+                      ... on DeliveryFlatRateOptionDefinition {
+                        name
+                      }
+                      ... on DeliveryValueBasedOptionDefinition {
+                        name
+                      }
+                      ... on DeliveryCarrierCalculatedOptionDefinition {
+                        name
+                      }
+                    }
+                    pageInfo {
+                      hasNextPage
+                    }
+                  }
+                }
+              }
+            }
+            pageInfo {
+              hasNextPage
+            }
+          }
+        }
+        GRAPHQL;
+
+        $result = $this->graphqlRequest($shopId, $query);
+        if (!($result['success'] ?? false)) {
+            return [
+                'success' => false,
+                'message' => $result['message'] ?? 'Unable to read Shopify Markets shipping settings.',
+                'errors' => $result['errors'] ?? [],
+            ];
+        }
+
+        $marketsConnection = data_get($result, 'data.markets', []);
+        if (data_get($marketsConnection, 'pageInfo.hasNextPage')) {
+            return [
+                'success' => false,
+                'message' => 'Shopify returned more than 100 markets; refusing to choose a market from incomplete results.',
+            ];
+        }
+
+        $usMarkets = [];
+        foreach (data_get($marketsConnection, 'nodes', []) as $market) {
+            if (($market['status'] ?? null) !== 'ACTIVE') {
+                continue;
+            }
+
+            $regions = data_get($market, 'conditions.regionsCondition.regions', []);
+            if (data_get($regions, 'pageInfo.hasNextPage')) {
+                return [
+                    'success' => false,
+                    'message' => 'Shopify returned more than 100 regions for a market; refusing to infer its country coverage.',
+                ];
+            }
+
+            $countryCodes = collect(data_get($regions, 'nodes', []))
+                ->pluck('code')
+                ->filter()
+                ->unique()
+                ->values()
+                ->all();
+
+            if ($countryCodes === ['US']) {
+                $usMarkets[] = $market;
+            }
+        }
+
+        if (count($usMarkets) !== 1) {
+            return [
+                'success' => false,
+                'message' => count($usMarkets) === 0
+                    ? 'No active US-only market was found. DTFTA will not create or alter the shop Markets.'
+                    : 'More than one active US-only market was found. DTFTA will not choose one automatically.',
+            ];
+        }
+
+        $market = $usMarkets[0];
+        $currencyCode = data_get($market, 'currencySettings.baseCurrency.currencyCode');
+        if ($currencyCode !== 'USD') {
+            return [
+                'success' => false,
+                'message' => 'The active US market must use USD to apply DTFTA’s existing USD shipping rates.',
+                'data' => [
+                    'market_id' => $market['id'] ?? null,
+                    'currency_code' => $currencyCode,
+                ],
+            ];
+        }
+
+        $optionsConnection = data_get($market, 'delivery.shipping.optionDefinitions', []);
+        if (data_get($optionsConnection, 'pageInfo.hasNextPage')) {
+            return [
+                'success' => false,
+                'message' => 'Shopify returned more than 100 shipping options for the US market; refusing to risk creating a duplicate.',
+            ];
+        }
+
+        $optionName = 'DTFTA Standard';
+        $existingOption = collect(data_get($optionsConnection, 'nodes', []))
+            ->first(fn (array $option): bool => ($option['name'] ?? null) === $optionName);
+
+        if ($existingOption) {
+            if (($existingOption['__typename'] ?? null) !== 'DeliveryWeightBasedOptionDefinition') {
+                return [
+                    'success' => false,
+                    'message' => 'A non-weight-based shipping option named DTFTA Standard already exists in the US market; it was left unchanged.',
+                ];
+            }
+
+            return [
+                'success' => true,
+                'message' => 'DTFTA Standard already exists in the US market; it was left unchanged.',
+                'data' => [
+                    'market_id' => $market['id'],
+                    'market_name' => $market['name'] ?? null,
+                    'option_id' => $existingOption['id'] ?? null,
+                    'option_name' => $optionName,
+                    'created' => false,
+                ],
+            ];
+        }
+
+        $locationGid = str_starts_with($locationId, 'gid://')
+            ? $locationId
+            : "gid://shopify/Location/{$locationId}";
+
+        $mutation = <<<'GRAPHQL'
+        mutation AddDtftaShippingToMarket($id: ID!, $input: MarketUpdateInput!) {
+          marketUpdate(id: $id, input: $input) {
+            market {
+              id
+            }
+            userErrors {
+              field
+              message
+              code
+            }
+          }
+        }
+        GRAPHQL;
+
+        $variables = [
+            'id' => $market['id'],
+            'input' => [
+                'delivery' => [
+                    'shipping' => [
+                        'isEnabled' => true,
+                        'optionDefinitionsToCreate' => [
+                            [
+                                'weightBased' => [
+                                    'name' => $optionName,
+                                    'currency' => 'USD',
+                                    'isActive' => true,
+                                    'rateGroups' => [
+                                        [
+                                            'conditions' => [
+                                                'originLocationsToAdd' => [$locationGid],
+                                            ],
+                                            'rates' => [
+                                                [
+                                                    'minWeight' => ['value' => 0, 'unit' => 'POUNDS'],
+                                                    'maxWeight' => ['value' => 1, 'unit' => 'POUNDS'],
+                                                    'price' => ['amount' => '4.99', 'currencyCode' => 'USD'],
+                                                ],
+                                                [
+                                                    'minWeight' => ['value' => 1.0001, 'unit' => 'POUNDS'],
+                                                    'maxWeight' => ['value' => 5, 'unit' => 'POUNDS'],
+                                                    'price' => ['amount' => '7.99', 'currencyCode' => 'USD'],
+                                                ],
+                                                [
+                                                    'minWeight' => ['value' => 5.0001, 'unit' => 'POUNDS'],
+                                                    'price' => ['amount' => '12.99', 'currencyCode' => 'USD'],
+                                                ],
+                                            ],
+                                        ],
+                                    ],
+                                ],
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+        ];
+
+        $result = $this->graphqlRequest($shopId, $mutation, $variables);
+        if (!($result['success'] ?? false)) {
+            return [
+                'success' => false,
+                'message' => $result['message'] ?? 'Failed to add DTFTA shipping to the US market.',
+                'errors' => $result['errors'] ?? [],
+            ];
+        }
+
+        $payload = data_get($result, 'data.marketUpdate');
+        if (!$payload) {
+            return [
+                'success' => false,
+                'message' => 'Shopify did not return the marketUpdate payload.',
+                'data' => $result['data'] ?? null,
+            ];
+        }
+
+        if (!empty($payload['userErrors'])) {
+            return [
+                'success' => false,
+                'message' => $payload['userErrors'][0]['message'] ?? 'Shopify rejected the DTFTA market shipping option.',
+                'errors' => $payload['userErrors'],
+            ];
+        }
+
+        return [
+            'success' => true,
+            'message' => 'DTFTA weight-based shipping was added to the US market.',
+            'data' => [
+                'market_id' => data_get($payload, 'market.id', $market['id']),
+                'market_name' => $market['name'] ?? null,
+                'option_name' => $optionName,
+                'created' => true,
+            ],
+        ];
+    }
+
 
     public function createCarrierService(
         int $shopId,
@@ -1695,6 +2344,9 @@ class ShopifyService
                         id
                         name
                         }
+                        pageInfo {
+                        hasNextPage
+                        }
                     }
                     }
                     locationGroupZones(first: 20) {
@@ -1759,6 +2411,9 @@ class ShopifyService
                                 percentageOfRateFee
                             }
                             }
+                        }
+                        pageInfo {
+                        hasNextPage
                         }
                         }
                     }
@@ -2164,6 +2819,9 @@ class ShopifyService
                             }
                             }
                         }
+                            pageInfo {
+                            hasNextPage
+                            }
                         }
                     }
                     }
@@ -2925,7 +3583,7 @@ class ShopifyService
     }
 
     /**
-     * Provision the fulfillment service and delivery profile for an installed shop.
+     * Provision fulfillment and shipping using Markets when enabled, otherwise delivery profiles.
      */
     public function provisionShopOnInstall(int $shopId, ?string $baseUrl = null): array
     {
@@ -2956,8 +3614,11 @@ class ShopifyService
         $serviceResult = null;
         $carrierServiceResult = null;
         $deliveryProfileResult = null;
+        $marketShippingResult = null;
         $useFallbackRate = false;
         $fallbackReason = null;
+        $marketDrivenShippingEnabled = false;
+        $shippingMode = 'delivery_profile';
         // Default shipping profile should use weight-based slabs (fallback),
         // even when carrier calculated shipping (app-calculated) is available.
         $deliveryProfileUsedWeightBasedDefault = false;
@@ -2965,6 +3626,39 @@ class ShopifyService
         // =============================
         // Fulfillment Service
         // =============================
+        if (empty($shop->fulfillment_service_id)) {
+            $existingServiceResult = $this->getFulfillmentServiceLocationId($shopId);
+
+            if ($existingServiceResult['success'] ?? false) {
+                $shop->refresh();
+                $shop->location_id = (string) data_get($existingServiceResult, 'data.location_id', '');
+                $shop->save();
+
+                Log::info('Recovered existing fulfillment service', [
+                    'shop_id' => $shopId,
+                    'fulfillment_service_id' => $shop->fulfillment_service_id,
+                    'location_id' => $shop->location_id,
+                ]);
+            } elseif (
+                ($existingServiceResult['message'] ?? null)
+                !== 'Could not find the existing DTFTA Fulfillment Service in Shopify.'
+            ) {
+                Log::error('Unable to resolve existing fulfillment service', [
+                    'shop_id' => $shopId,
+                    'result' => $existingServiceResult,
+                ]);
+
+                return [
+                    'success' => false,
+                    'message' => $existingServiceResult['message']
+                        ?? 'Unable to resolve the existing fulfillment service.',
+                    'data' => [
+                        'fulfillment_service_lookup' => $existingServiceResult,
+                    ],
+                ];
+            }
+        }
+
         if (empty($shop->fulfillment_service_id)) {
             Log::info('Creating fulfillment service', ['shop_id' => $shopId]);
     
@@ -3071,11 +3765,44 @@ class ShopifyService
             'tracking_support' => true,
         ]);
         $service->save();
+
+        $marketStatusResult = $this->getMarketDrivenShippingStatus($shopId);
+        if (!($marketStatusResult['success'] ?? false)) {
+            Log::error('Unable to detect Shopify market-driven shipping status', [
+                'shop_id' => $shopId,
+                'result' => $marketStatusResult,
+            ]);
+
+            return [
+                'success' => false,
+                'message' => $marketStatusResult['message']
+                    ?? 'Unable to detect Shopify market-driven shipping status.',
+                'data' => ['market_status' => $marketStatusResult],
+            ];
+        }
+
+        $marketDrivenShippingEnabled = (bool) ($marketStatusResult['enabled'] ?? false);
+        if ($marketDrivenShippingEnabled) {
+            $scopeResult = $this->validateMarketShippingScopes($shop);
+            if (!($scopeResult['success'] ?? false)) {
+                Log::error('Market-driven shipping scopes are missing', [
+                    'shop_id' => $shopId,
+                    'missing_scopes' => $scopeResult['missing_scopes'] ?? [],
+                ]);
+
+                return [
+                    'success' => false,
+                    'message' => $scopeResult['message']
+                        ?? 'Market-driven shipping requires additional Shopify scopes.',
+                    'data' => ['market_status' => $marketStatusResult],
+                ];
+            }
+        }
     
         // =============================
         // Carrier Service / CCS detection
         // =============================
-        if (empty($shop->carrier_service_id)) {
+        if (!$marketDrivenShippingEnabled && empty($shop->carrier_service_id)) {
             Log::info('Creating carrier service', ['shop_id' => $shopId]);
     
             $carrierServiceResult = $this->createCarrierService(
@@ -3119,7 +3846,7 @@ class ShopifyService
                     'carrier_service_id' => $shop->carrier_service_id,
                 ]);
             }
-        } else {
+        } elseif (!$marketDrivenShippingEnabled) {
             Log::info('Carrier service already exists; using weight-based delivery profile default', [
                 'shop_id' => $shopId,
                 'carrier_service_id' => $shop->carrier_service_id,
@@ -3129,7 +3856,178 @@ class ShopifyService
         // =============================
         // Delivery Profile
         // =============================
-        if (!empty($shop->location_id)) {
+        if ($marketDrivenShippingEnabled) {
+            $appOwnedProfileId = null;
+
+            if (!empty($shop->shipping_profile_id)) {
+                $ownershipResult = $this->getSavedDeliveryProfileOwnership(
+                    (int) $shop->id,
+                    (string) $shop->shipping_profile_id
+                );
+
+                if (!($ownershipResult['success'] ?? false)) {
+                    return [
+                        'success' => false,
+                        'message' => $ownershipResult['message']
+                            ?? 'Unable to verify the saved Shopify delivery profile.',
+                        'data' => ['profile_ownership' => $ownershipResult],
+                    ];
+                }
+
+                if (($ownershipResult['ownership'] ?? null) === 'app') {
+                    $appOwnedProfileId = (string) $shop->shipping_profile_id;
+                }
+            } else {
+                $profileSearchResult = $this->findAppOwnedDtftaDeliveryProfile((int) $shop->id);
+                if (!($profileSearchResult['success'] ?? false)) {
+                    return [
+                        'success' => false,
+                        'message' => $profileSearchResult['message']
+                            ?? 'Unable to find the existing DTFTA app-owned delivery profile.',
+                        'data' => ['profile_search' => $profileSearchResult],
+                    ];
+                }
+
+                $appOwnedProfile = $profileSearchResult['profile'] ?? null;
+                if (is_array($appOwnedProfile) && !empty($appOwnedProfile['id'])) {
+                    $shop->shipping_profile_id = (string) $appOwnedProfile['id'];
+                    $shop->save();
+                    $appOwnedProfileId = (string) $appOwnedProfile['id'];
+                }
+            }
+
+            if ($appOwnedProfileId !== null) {
+                $grantedScopes = preg_split(
+                    '/[\s,]+/',
+                    trim((string) $shop->shopify_scopes),
+                    -1,
+                    PREG_SPLIT_NO_EMPTY
+                ) ?: [];
+                if (!in_array('write_shipping', $grantedScopes, true)) {
+                    return [
+                        'success' => false,
+                        'message' => 'Updating the DTFTA fallback profile requires the write_shipping scope. Reauthorize the app to grant this scope.',
+                        'data' => ['missing_scopes' => ['write_shipping']],
+                    ];
+                }
+
+                $deliveryProfileResult = $this->disableAppOwnedDeliveryProfileUsRates(
+                    (int) $shop->id,
+                    $appOwnedProfileId,
+                    (string) $shop->location_id
+                );
+
+                if (!($deliveryProfileResult['success'] ?? false)) {
+                    Log::error('DTFTA app-owned delivery profile rates could not be disabled for Market shipping', [
+                        'shop_id' => $shopId,
+                        'shipping_profile_id' => $appOwnedProfileId,
+                        'result' => $deliveryProfileResult,
+                    ]);
+
+                    return [
+                        'success' => false,
+                        'message' => $deliveryProfileResult['message']
+                            ?? 'Failed to disable DTFTA app-owned profile rates for Market shipping.',
+                        'data' => [
+                            'delivery_profile' => $deliveryProfileResult['data'] ?? null,
+                        ],
+                    ];
+                }
+
+                $groupId = data_get(
+                    $deliveryProfileResult,
+                    'data.profileLocationGroups.0.locationGroup.id'
+                );
+                if ($groupId) {
+                    $shop->delivery_location_group_id = (string) $groupId;
+                    $shop->save();
+                }
+
+                Log::info('Disabled US rates on the DTFTA app-owned profile for Market shipping', [
+                    'shop_id' => $shopId,
+                    'shipping_profile_id' => $appOwnedProfileId,
+                    'delivery_location_group_id' => $shop->delivery_location_group_id,
+                ]);
+            }
+
+            $marketShippingResult = $this->ensureMarketDrivenUsShippingOption(
+                (int) $shop->id,
+                (string) $shop->location_id
+            );
+
+            if (!($marketShippingResult['success'] ?? false)) {
+                $fallbackRestoreResult = null;
+                if ($appOwnedProfileId !== null) {
+                    $fallbackRestoreResult = $this->syncDeliveryProfileConfigurationFlat(
+                        (int) $shop->id,
+                        $appOwnedProfileId,
+                        (string) $shop->location_id,
+                        'DTFTA Shipping',
+                        'USD'
+                    );
+
+                    if ($fallbackRestoreResult['success'] ?? false) {
+                        $groupId = data_get(
+                            $fallbackRestoreResult,
+                            'data.profileLocationGroups.0.locationGroup.id'
+                        );
+                        if ($groupId) {
+                            $shop->delivery_location_group_id = (string) $groupId;
+                            $shop->save();
+                        }
+
+                        Log::warning('Market shipping setup failed; restored DTFTA profile rates as fallback', [
+                            'shop_id' => $shopId,
+                            'shipping_profile_id' => $appOwnedProfileId,
+                        ]);
+                    } else {
+                        Log::critical('Market shipping setup and DTFTA profile fallback restoration both failed', [
+                            'shop_id' => $shopId,
+                            'shipping_profile_id' => $appOwnedProfileId,
+                            'market_result' => $marketShippingResult,
+                            'fallback_result' => $fallbackRestoreResult,
+                        ]);
+                    }
+                }
+
+                Log::error('Market-driven shipping provisioning failed', [
+                    'shop_id' => $shopId,
+                    'result' => $marketShippingResult,
+                ]);
+
+                return [
+                    'success' => false,
+                    'message' => $marketShippingResult['message']
+                        ?? 'Failed to provision DTFTA shipping in the US market.',
+                    'data' => [
+                        'market_shipping' => $marketShippingResult,
+                        'delivery_profile' => $deliveryProfileResult['data'] ?? null,
+                        'fallback_profile_restored' => (bool) ($fallbackRestoreResult['success'] ?? false),
+                        'fallback_restore' => $fallbackRestoreResult,
+                    ],
+                ];
+            }
+
+            $shippingMode = 'market';
+        } elseif (!empty($shop->location_id)) {
+            if (empty($shop->shipping_profile_id)) {
+                $profileSearchResult = $this->findAppOwnedDtftaDeliveryProfile((int) $shop->id);
+                if (!($profileSearchResult['success'] ?? false)) {
+                    return [
+                        'success' => false,
+                        'message' => $profileSearchResult['message']
+                            ?? 'Unable to find the existing DTFTA app-owned delivery profile.',
+                        'data' => ['profile_search' => $profileSearchResult],
+                    ];
+                }
+
+                $existingProfile = $profileSearchResult['profile'] ?? null;
+                if (is_array($existingProfile) && !empty($existingProfile['id'])) {
+                    $shop->shipping_profile_id = (string) $existingProfile['id'];
+                    $shop->save();
+                }
+            }
+
             if (empty($shop->shipping_profile_id)) {
                 if ($useFallbackRate || empty($shop->carrier_service_id)) {
                     Log::info('Creating weight-based delivery profile (fallback slabs)', [
@@ -3276,23 +4174,31 @@ class ShopifyService
             'shop_id' => $shopId,
             'used_fallback_rate' => $deliveryProfileUsedWeightBasedDefault,
             'fallback_reason' => $fallbackReason,
+            'shipping_mode' => $shippingMode,
         ]);
     
         return [
             'success' =>
                 ($serviceResult ? (bool) ($serviceResult['success'] ?? false) : true) &&
-                ($deliveryProfileResult ? (bool) ($deliveryProfileResult['success'] ?? false) : true),
+                ($deliveryProfileResult ? (bool) ($deliveryProfileResult['success'] ?? false) : true) &&
+                ($marketShippingResult ? (bool) ($marketShippingResult['success'] ?? false) : true),
             'data' => [
                 'fulfillment_service' => $serviceResult['data'] ?? null,
                 'carrier_service' => data_get($carrierServiceResult, 'data.carrierServiceCreate.carrierService'),
                 'delivery_profile' => $deliveryProfileResult['data'] ?? null,
+                'market_shipping' => $marketShippingResult['data'] ?? null,
+                'shipping_mode' => $shippingMode,
                 'webhooks' => [],
                 'used_fallback_rate' => $deliveryProfileUsedWeightBasedDefault,
                 'fallback_reason' => $fallbackReason,
             ],
-            'message' => $deliveryProfileUsedWeightBasedDefault
-                ? 'Provisioning completed with weight-based delivery profile default'
-                : 'Provisioning completed',
+            'message' => $shippingMode === 'market'
+                ? 'Provisioning completed with shipping configured for the US market'
+                : ($shippingMode === 'app_profile'
+                    ? 'Provisioning completed using the existing app-owned delivery profile'
+                    : ($deliveryProfileUsedWeightBasedDefault
+                    ? 'Provisioning completed with weight-based delivery profile default'
+                    : 'Provisioning completed')),
         ];
     }
 
@@ -4580,7 +5486,7 @@ class ShopifyService
 
 
     /**
-     * Assign one or more product variants to an existing Shopify delivery profile.
+     * Assign variants to a legacy delivery profile or ensure market shipping is configured.
      *
      * $deliveryProfileId can be either:
      * - gid://shopify/DeliveryProfile/123
@@ -4590,85 +5496,12 @@ class ShopifyService
      * - ["gid://shopify/ProductVariant/111", "gid://shopify/ProductVariant/222"]
      * - [111, 222]
      */
-    private function findDeliveryProfileByName(int $shopId, string $profileName): array
-    {
-        $query = <<<'GRAPHQL'
-        query FindDeliveryProfileByName {
-          deliveryProfiles(first: 50) {
-            edges {
-              node {
-                id
-                name
-              }
-            }
-          }
-        }
-        GRAPHQL;
-
-        $result = $this->graphqlRequest($shopId, $query);
-        if (! ($result['success'] ?? false)) {
-            return [
-                'success' => false,
-                'status' => $result['status'] ?? 500,
-                'message' => $result['message'] ?? 'Failed to retrieve Shopify delivery profiles.',
-                'errors' => $result['errors'] ?? [],
-            ];
-        }
-
-        $matches = array_values(array_filter(
-            data_get($result, 'data.deliveryProfiles.edges', []),
-            fn ($edge) => data_get($edge, 'node.name') === $profileName
-        ));
-
-        if (count($matches) !== 1) {
-            return [
-                'success' => false,
-                'status' => count($matches) > 1 ? 409 : 404,
-                'message' => count($matches) > 1
-                    ? "Multiple Shopify delivery profiles are named {$profileName}."
-                    : "Shopify delivery profile {$profileName} was not found.",
-                'errors' => [],
-            ];
-        }
-
-        return [
-            'success' => true,
-            'status' => 200,
-            'delivery_profile_id' => data_get($matches[0], 'node.id'),
-        ];
-    }
-
     public function assignVariantsToDeliveryProfile(
         int $shopId,
         string $deliveryProfileId,
         array $variantIds
     ): array {
         try {
-            $deliveryProfileId = trim($deliveryProfileId);
-            if ($deliveryProfileId === '') {
-                $profileResult = $this->findDeliveryProfileByName($shopId, 'DTFTA Shipping');
-                if (! ($profileResult['success'] ?? false)) {
-                    return [
-                        'success' => false,
-                        'status' => $profileResult['status'] ?? 500,
-                        'message' => $profileResult['message'] ?? 'Failed to resolve the DTFTA Shipping profile.',
-                        'data' => null,
-                        'errors' => $profileResult['errors'] ?? [],
-                    ];
-                }
-
-                $deliveryProfileId = (string) $profileResult['delivery_profile_id'];
-                $shop = Shop::find($shopId);
-                if ($shop && empty($shop->shipping_profile_id)) {
-                    $shop->shipping_profile_id = $deliveryProfileId;
-                    $shop->save();
-                }
-            }
-
-            $profileGid = str_starts_with($deliveryProfileId, 'gid://')
-                ? $deliveryProfileId
-                : "gid://shopify/DeliveryProfile/{$deliveryProfileId}";
-
             $variantGids = array_values(array_filter(array_map(function ($id) {
                 $value = trim((string) $id);
                 if ($value === '') {
@@ -4689,6 +5522,203 @@ class ShopifyService
                     'errors' => [],
                 ];
             }
+
+            $shop = Shop::find($shopId);
+            if (!$shop) {
+                return [
+                    'success' => false,
+                    'status' => 404,
+                    'message' => 'Shop not found',
+                    'data' => null,
+                    'errors' => [],
+                ];
+            }
+
+            $marketStatusResult = $this->getMarketDrivenShippingStatus($shopId);
+            if (!($marketStatusResult['success'] ?? false)) {
+                return [
+                    'success' => false,
+                    'status' => 502,
+                    'message' => $marketStatusResult['message']
+                        ?? 'Unable to detect Shopify market-driven shipping status.',
+                    'data' => null,
+                    'errors' => $marketStatusResult['errors'] ?? [],
+                ];
+            }
+
+            if ($marketStatusResult['enabled']) {
+                $scopeResult = $this->validateMarketShippingScopes($shop);
+                if (!($scopeResult['success'] ?? false)) {
+                    return [
+                        'success' => false,
+                        'status' => 403,
+                        'message' => $scopeResult['message'],
+                        'data' => null,
+                        'errors' => [],
+                    ];
+                }
+
+                $appOwnedProfileId = null;
+                $savedProfileId = trim($deliveryProfileId)
+                    ?: trim((string) $shop->shipping_profile_id);
+                if ($savedProfileId !== '') {
+                    $ownershipResult = $this->getSavedDeliveryProfileOwnership($shopId, $savedProfileId);
+                    if (!($ownershipResult['success'] ?? false)) {
+                        return [
+                            'success' => false,
+                            'status' => 502,
+                            'message' => $ownershipResult['message']
+                                ?? 'Unable to verify the saved Shopify delivery profile.',
+                            'data' => null,
+                            'errors' => $ownershipResult['errors'] ?? [],
+                        ];
+                    }
+
+                    if (($ownershipResult['ownership'] ?? null) === 'app') {
+                        $appOwnedProfileId = $savedProfileId;
+                    }
+                } else {
+                    $profileSearchResult = $this->findAppOwnedDtftaDeliveryProfile($shopId);
+                    if (!($profileSearchResult['success'] ?? false)) {
+                        return [
+                            'success' => false,
+                            'status' => 502,
+                            'message' => $profileSearchResult['message']
+                                ?? 'Unable to find the existing DTFTA app-owned delivery profile.',
+                            'data' => null,
+                            'errors' => $profileSearchResult['errors'] ?? [],
+                        ];
+                    }
+
+                    $appOwnedProfile = $profileSearchResult['profile'] ?? null;
+                    if (is_array($appOwnedProfile) && !empty($appOwnedProfile['id'])) {
+                        $appOwnedProfileId = (string) $appOwnedProfile['id'];
+                        $shop->shipping_profile_id = $appOwnedProfileId;
+                        $shop->save();
+                    }
+                }
+
+                if ($appOwnedProfileId !== null) {
+                    $deliveryProfileId = $appOwnedProfileId;
+                } else {
+                    $locationId = trim((string) $shop->location_id);
+                    if ($locationId === '') {
+                        $locationResult = $this->getFulfillmentServiceLocationId($shopId);
+                        if (!($locationResult['success'] ?? false)) {
+                            return [
+                                'success' => false,
+                                'status' => $locationResult['status'] ?? 422,
+                                'message' => $locationResult['message']
+                                    ?? 'Unable to resolve the DTFTA fulfillment location.',
+                                'data' => null,
+                                'errors' => $locationResult['errors'] ?? [],
+                            ];
+                        }
+
+                        $locationId = (string) data_get($locationResult, 'data.location_id', '');
+                        if ($locationId === '') {
+                            return [
+                                'success' => false,
+                                'status' => 422,
+                                'message' => 'Shopify did not return the DTFTA fulfillment location.',
+                                'data' => null,
+                                'errors' => [],
+                            ];
+                        }
+
+                        $shop->location_id = $locationId;
+                        $shop->save();
+                    }
+
+                    $marketShippingResult = $this->ensureMarketDrivenUsShippingOption($shopId, $locationId);
+                    if (!($marketShippingResult['success'] ?? false)) {
+                        return [
+                            'success' => false,
+                            'status' => 422,
+                            'message' => $marketShippingResult['message']
+                                ?? 'Failed to ensure DTFTA shipping is configured in the US market.',
+                            'data' => $marketShippingResult['data'] ?? null,
+                            'errors' => $marketShippingResult['errors'] ?? [],
+                        ];
+                    }
+
+                    return [
+                        'success' => true,
+                        'status' => 200,
+                        'message' => 'Market shipping is configured; variant delivery-profile assignment is not required.',
+                        'data' => [
+                            'shipping_mode' => 'market',
+                            'market_shipping' => $marketShippingResult['data'] ?? null,
+                            'assigned_variants' => [],
+                        ],
+                        'errors' => [],
+                    ];
+                }
+            }
+
+            $deliveryProfileId = trim($deliveryProfileId);
+            if ($deliveryProfileId === '') {
+                $locationId = trim((string) $shop->location_id);
+                if ($locationId === '') {
+                    $locationResult = $this->getFulfillmentServiceLocationId($shopId);
+                    if (!($locationResult['success'] ?? false)) {
+                        return [
+                            'success' => false,
+                            'status' => $locationResult['status'] ?? 422,
+                            'message' => $locationResult['message']
+                                ?? 'Unable to resolve the DTFTA fulfillment location.',
+                            'data' => null,
+                            'errors' => $locationResult['errors'] ?? [],
+                        ];
+                    }
+
+                    $locationId = (string) data_get($locationResult, 'data.location_id', '');
+                    if ($locationId === '') {
+                        return [
+                            'success' => false,
+                            'status' => 422,
+                            'message' => 'Shopify did not return the DTFTA fulfillment location.',
+                            'data' => null,
+                            'errors' => [],
+                        ];
+                    }
+
+                    $shop->location_id = $locationId;
+                }
+
+                $profileResult = $this->createDeliveryProfile($shopId, $locationId);
+                if (!($profileResult['success'] ?? false)) {
+                    return [
+                        'success' => false,
+                        'status' => $profileResult['status'] ?? 422,
+                        'message' => $profileResult['message'] ?? 'Failed to create the DTFTA shipping profile.',
+                        'data' => $profileResult['data'] ?? null,
+                        'errors' => $profileResult['errors'] ?? [],
+                    ];
+                }
+
+                $deliveryProfileId = trim((string) data_get($profileResult, 'data.id', ''));
+                if ($deliveryProfileId === '') {
+                    return [
+                        'success' => false,
+                        'status' => 502,
+                        'message' => 'Shopify did not return the DTFTA shipping profile ID.',
+                        'data' => $profileResult['data'] ?? null,
+                        'errors' => [],
+                    ];
+                }
+
+                $shop->shipping_profile_id = $deliveryProfileId;
+                $shop->delivery_location_group_id = data_get(
+                    $profileResult,
+                    'data.profileLocationGroups.0.locationGroup.id'
+                );
+                $shop->save();
+            }
+
+            $profileGid = str_starts_with($deliveryProfileId, 'gid://')
+                ? $deliveryProfileId
+                : "gid://shopify/DeliveryProfile/{$deliveryProfileId}";
 
                     $mutation = <<<'GRAPHQL'
             mutation AssignVariantsToDeliveryProfile($id: ID!, $profile: DeliveryProfileInput!) {
