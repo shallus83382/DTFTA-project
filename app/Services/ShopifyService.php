@@ -1807,9 +1807,6 @@ class ShopifyService
                       ... on DeliveryValueBasedOptionDefinition {
                         name
                       }
-                      ... on DeliveryCarrierCalculatedOptionDefinition {
-                        name
-                      }
                     }
                     pageInfo {
                       hasNextPage

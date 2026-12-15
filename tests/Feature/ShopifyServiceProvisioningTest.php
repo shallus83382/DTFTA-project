@@ -262,6 +262,12 @@ class ShopifyServiceProvisioningTest extends TestCase
         Http::assertNotSent(fn (ClientRequest $request): bool =>
             str_contains(data_get($request->data(), 'query', ''), 'CreateDeliveryProfile')
         );
+        Http::assertNotSent(fn (ClientRequest $request): bool =>
+            str_contains(
+                data_get($request->data(), 'query', ''),
+                '... on DeliveryCarrierCalculatedOptionDefinition'
+            )
+        );
     }
 
     public function test_market_driven_shop_gets_existing_us_market_shipping_option_without_legacy_profile(): void
