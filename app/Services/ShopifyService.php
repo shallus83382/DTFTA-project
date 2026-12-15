@@ -1779,17 +1779,15 @@ class ShopifyService
                       __typename
                       ... on MarketRegionCountry {
                         code
+                        currency {
+                          currencyCode
+                        }
                       }
                     }
                     pageInfo {
                       hasNextPage
                     }
                   }
-                }
-              }
-              currencySettings {
-                baseCurrency {
-                  currencyCode
                 }
               }
               delivery {
@@ -1875,7 +1873,12 @@ class ShopifyService
         }
 
         $market = $usMarkets[0];
-        $currencyCode = data_get($market, 'currencySettings.baseCurrency.currencyCode');
+        $usRegion = collect(data_get(
+            $market,
+            'conditions.regionsCondition.regions.nodes',
+            []
+        ))->first(fn (array $region): bool => ($region['code'] ?? null) === 'US');
+        $currencyCode = data_get($usRegion, 'currency.currencyCode');
         if ($currencyCode !== 'USD') {
             return [
                 'success' => false,

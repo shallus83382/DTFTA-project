@@ -322,13 +322,11 @@ class ShopifyServiceProvisioningTest extends TestCase
                                             'nodes' => [[
                                                 '__typename' => 'MarketRegionCountry',
                                                 'code' => 'US',
+                                                'currency' => ['currencyCode' => 'USD'],
                                             ]],
                                             'pageInfo' => ['hasNextPage' => false],
                                         ],
                                     ],
-                                ],
-                                'currencySettings' => [
-                                    'baseCurrency' => ['currencyCode' => 'USD'],
                                 ],
                                 'delivery' => [
                                     'shipping' => [
@@ -810,13 +808,11 @@ class ShopifyServiceProvisioningTest extends TestCase
                                             'nodes' => [[
                                                 '__typename' => 'MarketRegionCountry',
                                                 'code' => 'US',
+                                                'currency' => ['currencyCode' => 'USD'],
                                             ]],
                                             'pageInfo' => ['hasNextPage' => false],
                                         ],
                                     ],
-                                ],
-                                'currencySettings' => [
-                                    'baseCurrency' => ['currencyCode' => 'USD'],
                                 ],
                                 'delivery' => [
                                     'shipping' => [
@@ -1012,13 +1008,11 @@ class ShopifyServiceProvisioningTest extends TestCase
                                     'nodes' => [[
                                         '__typename' => 'MarketRegionCountry',
                                         'code' => 'US',
+                                        'currency' => ['currencyCode' => 'USD'],
                                     ]],
                                     'pageInfo' => ['hasNextPage' => false],
                                 ],
                             ],
-                        ],
-                        'currencySettings' => [
-                            'baseCurrency' => ['currencyCode' => 'USD'],
                         ],
                         'delivery' => [
                             'shipping' => [
