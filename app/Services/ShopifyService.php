@@ -1421,10 +1421,9 @@ class ShopifyService
             return ['success' => true];
         }
 
-        $missingScopes = array_values(array_diff(
-            ['read_markets', 'write_markets'],
-            $grantedScopes
-        ));
+        $missingScopes = in_array('write_markets', $grantedScopes, true)
+            ? []
+            : ['write_markets'];
 
         if (
             !in_array('read_shipping', $grantedScopes, true)

@@ -269,7 +269,7 @@ class ShopifyServiceProvisioningTest extends TestCase
         $shop = Shop::create([
             'shop_domain' => 'market-shipping-test.myshopify.com',
             'shopify_access_token' => encrypt('test-token'),
-            'shopify_scopes' => 'read_markets,write_markets,write_shipping',
+            'shopify_scopes' => 'write_markets,write_shipping',
             'fulfillment_service_id' => 'gid://shopify/FulfillmentService/123',
             'location_id' => 'gid://shopify/Location/789',
         ]);
